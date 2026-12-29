@@ -1,7 +1,14 @@
-# llm-router
+# siftline
 
 Cloud-side LLM routing as a Go library. Given a request and a pool of
 models, it picks one model and tells you why.
+
+Sift, then line. Hard constraints **sift** the pool down to the models
+that can serve the request, rejecting on a single veto and never
+producing a score. Soft scoring then **lines** the survivors up by
+quality, cost, latency and load. Every factor that produced the ordering
+is kept in the result, so a decision can be explained, audited and
+replayed.
 
 ```
 request ──► hard constraints ──► soft scoring ──► ranked candidates
@@ -21,14 +28,14 @@ request ──► hard constraints ──► soft scoring ──► ranked candi
   decision belongs to a separate edge router.
 
 It is a library, not a gateway. Authentication, rate limiting, protocol
-translation and provider fail-over stay in the caller; `llm-router`
+translation and provider fail-over stay in the caller; `siftline`
 answers one question: given this request and these models, which one
 should handle it, and why.
 
 ## Install
 
 ```
-go get github.com/azdbaaaaaa/llm-router
+go get github.com/azdbaaaaaa/siftline
 ```
 
 Requires Go 1.25 or later.
@@ -42,7 +49,7 @@ import (
 	"context"
 	"fmt"
 
-	router "github.com/azdbaaaaaa/llm-router"
+	router "github.com/azdbaaaaaa/siftline"
 )
 
 func main() {

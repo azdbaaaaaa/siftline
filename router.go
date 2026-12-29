@@ -1,4 +1,4 @@
-package llmrouter
+package siftline
 
 import (
 	"context"
@@ -10,7 +10,7 @@ import (
 // ErrNoCandidate is returned when no model in the pool satisfies the hard
 // constraints. The Decision returned alongside it still lists every model
 // with the reason it was rejected.
-var ErrNoCandidate = errors.New("llmrouter: no eligible candidate")
+var ErrNoCandidate = errors.New("siftline: no eligible candidate")
 
 // Modality is a bitmask of input modalities a request or model supports.
 type Modality uint8

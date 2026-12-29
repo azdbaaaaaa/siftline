@@ -1,4 +1,4 @@
-package llmrouter
+package siftline
 
 import (
 	"context"
@@ -39,10 +39,10 @@ func New(opts ...Option) (Router, error) {
 // validateConfig rejects non-finite numbers and out-of-range penalties.
 func validateConfig(cfg *Config) error {
 	if math.IsNaN(cfg.AffinityPenalty) || math.IsInf(cfg.AffinityPenalty, 0) || cfg.AffinityPenalty <= 0 || cfg.AffinityPenalty > 1 {
-		return fmt.Errorf("llmrouter: AffinityPenalty must be in (0, 1], got %v", cfg.AffinityPenalty)
+		return fmt.Errorf("siftline: AffinityPenalty must be in (0, 1], got %v", cfg.AffinityPenalty)
 	}
 	if math.IsNaN(cfg.QualityOnMissing) || cfg.QualityOnMissing < 0 || cfg.QualityOnMissing > 1 {
-		return fmt.Errorf("llmrouter: QualityOnMissing must be in [0, 1], got %v", cfg.QualityOnMissing)
+		return fmt.Errorf("siftline: QualityOnMissing must be in [0, 1], got %v", cfg.QualityOnMissing)
 	}
 	for name, v := range map[string]float64{
 		"Weights.Quality": cfg.Weights.Quality,
@@ -51,7 +51,7 @@ func validateConfig(cfg *Config) error {
 		"Weights.Load":    cfg.Weights.Load,
 	} {
 		if math.IsNaN(v) || math.IsInf(v, 0) {
-			return fmt.Errorf("llmrouter: %s must be finite, got %v", name, v)
+			return fmt.Errorf("siftline: %s must be finite, got %v", name, v)
 		}
 	}
 	return nil
@@ -129,7 +129,7 @@ func WithObjective(o Objective) Option {
 // Route runs the three routing layers for one request.
 func (r *router) Route(ctx context.Context, req *Request, pool []*Model, opts ...Option) (*Decision, error) {
 	if req == nil {
-		return nil, fmt.Errorf("llmrouter: request is nil")
+		return nil, fmt.Errorf("siftline: request is nil")
 	}
 	if len(pool) == 0 {
 		return nil, ErrNoCandidate
@@ -137,13 +137,13 @@ func (r *router) Route(ctx context.Context, req *Request, pool []*Model, opts ..
 	seen := make(map[string]struct{}, len(pool))
 	for i, m := range pool {
 		if m == nil {
-			return nil, fmt.Errorf("llmrouter: pool[%d] is nil", i)
+			return nil, fmt.Errorf("siftline: pool[%d] is nil", i)
 		}
 		if m.Pricing.InputPerMTok < 0 || m.Pricing.OutputPerMTok < 0 {
-			return nil, fmt.Errorf("llmrouter: pool[%d] (%s) has negative pricing", i, m.ID)
+			return nil, fmt.Errorf("siftline: pool[%d] (%s) has negative pricing", i, m.ID)
 		}
 		if _, dup := seen[m.ID]; dup {
-			return nil, fmt.Errorf("llmrouter: pool has duplicate model id %q", m.ID)
+			return nil, fmt.Errorf("siftline: pool has duplicate model id %q", m.ID)
 		}
 		seen[m.ID] = struct{}{}
 	}

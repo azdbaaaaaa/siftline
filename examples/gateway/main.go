@@ -6,7 +6,7 @@ import (
 	"log"
 	"time"
 
-	router "github.com/azdbaaaaaa/llm-router"
+	router "github.com/azdbaaaaaa/siftline"
 )
 
 // A minimal gateway-side router. It wires a predictor, a runtime source

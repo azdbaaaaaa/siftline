@@ -1,6 +1,8 @@
-# 开源云端 LLM 智能路由算法设计
+# Siftline：开源云端 LLM 智能路由算法设计
 
 日期：2026-12-29
+
+命名：sift（筛、逐项细查）+ line（链路、排序）。对应算法的两层结构：L1 硬约束先做“筛”，一票否决，不产生分数；L2 四因子加权做“评”，输出可解释的候选排序。sift 在英文中兼有“细查证据”的含义，与算法强调的可解释、可审计、可回放一致。中文可称“筛线”。
 
 仓库定位：一个可嵌入的 Go 库，为每条已到达云端的请求从候选模型中选出一个模型。它不包含网关、协议适配和供应商故障切换，只负责“给定请求和模型池，该用哪个模型”这一步决策，输出排序和理由。网关或 Agent 框架把它作为库引用，用自己的方式执行调用。
 
@@ -171,7 +173,7 @@ type ConstraintResult struct {
 }
 
 // ErrNoCandidate 在 L1 过滤后候选集为空时返回。Decision 仍带全部过滤原因。
-var ErrNoCandidate = errors.New("llmrouter: no eligible candidate")
+var ErrNoCandidate = errors.New("siftline: no eligible candidate")
 
 // QualityPredictor 为每个候选模型预测该请求的预期质量，输出范围 [0, 1]。
 // 不同实现（静态表、Elo、双塔）共用此接口，Router 不关心具体算法。
@@ -652,7 +654,7 @@ v0.1 实现状态：`Calibration` 类型和 `FitCalibration` 已实现并有测�
 ## 8. 仓库结构
 
 ```
-llm-router/
+siftline/
 ├── go.mod
 ├── LICENSE                  # Apache-2.0
 ├── README.md
@@ -688,7 +690,7 @@ llm-router/
 
 ### 8.1 版本与兼容性
 
-- 模块路径 `github.com/<org>/llm-router`，Go 版本跟随最近两个正式发布版。
+- 模块路径 `github.com/<org>/siftline`，Go 版本跟随最近两个正式发布版。
 - v1 之前 API 可能变动，每次变动在 CHANGELOG 中记录迁移方式。
 - `Decision`、`Candidate`、`FactorScores`、`FactorValue`、`Trace`、`ConstraintResult` 是下游最常解析的结构，字段只增不改不删；新增字段必须有零值语义。
 - `Config` 不直接暴露给下游构造，统一通过 `Option` 函数设置，新增配置项不破坏已有调用。
