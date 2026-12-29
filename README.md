@@ -1,0 +1,277 @@
+# llm-router
+
+Cloud-side LLM routing as a Go library. Given a request and a pool of
+models, it picks one model and tells you why.
+
+```
+request ──► hard constraints ──► soft scoring ──► ranked candidates
+              modality             quality          score = G × A
+              context window       cost             A = weighted sum of normalised factors
+              tools                latency          G = session affinity
+              privacy              load
+              availability
+```
+
+- **No dependencies** beyond the Go standard library.
+- **Explainable**: every candidate carries its raw and normalised factor
+  values plus the source of each.
+- **Safe by default**: missing data never silently rewards or punishes a
+  model; invalid input returns an error instead of being coerced.
+- **Cloud-only**: the on-device "should this go to the cloud at all"
+  decision belongs to a separate edge router.
+
+## Install
+
+```
+go get github.com/azdbaaaaaa/llm-router
+```
+
+Requires Go 1.25 or later.
+
+## Quick start
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+
+	router "github.com/azdbaaaaaa/llm-router"
+)
+
+func main() {
+	pool := []*router.Model{
+		{
+			ID:            "strong",
+			ContextWindow: 128000,
+			Modalities:    router.ModalityText | router.ModalityImage,
+			SupportsTools: true,
+			Pricing:       router.Pricing{InputPerMTok: 15, OutputPerMTok: 60},
+			Capabilities:  map[string]float64{"code": 0.95, "chat": 0.92},
+			MaxInflight:   64,
+		},
+		{
+			ID:            "cheap",
+			ContextWindow: 32000,
+			Modalities:    router.ModalityText,
+			Pricing:       router.Pricing{InputPerMTok: 0.5, OutputPerMTok: 2},
+			Capabilities:  map[string]float64{"code": 0.55, "chat": 0.80},
+			MaxInflight:   128,
+		},
+	}
+
+	r, err := router.New(
+		router.WithPredictor(router.NewStaticPredictor()),
+		router.WithObjective(router.ObjectiveBalanced),
+	)
+	if err != nil {
+		panic(err)
+	}
+
+	dec, err := r.Route(context.Background(), &router.Request{
+		TaskType:      "code",
+		ContextTokens: 1200,
+		Messages:      []router.Message{{Role: "user", Content: "write a quicksort"}},
+	}, pool)
+	if err != nil {
+		panic(err)
+	}
+
+	fmt.Println("selected:", dec.Selected.Model.ID)
+	for _, c := range dec.Candidates {
+		fmt.Printf("%-8s score=%.3f  quality=%.2f(%s) cost=%.2f latency=%.2f(%s) load=%.2f(%s)\n",
+			c.Model.ID, c.Score,
+			c.Factors.Quality.Normalized, c.Factors.Quality.Source,
+			c.Factors.Cost.Normalized,
+			c.Factors.Latency.Normalized, c.Factors.Latency.Source,
+			c.Factors.Load.Normalized, c.Factors.Load.Source)
+	}
+}
+```
+
+A fuller example with runtime state, sessions and privacy filtering is
+in [`examples/gateway`](examples/gateway/main.go):
+
+```
+go run ./examples/gateway
+```
+
+## How scoring works
+
+Each candidate that passes the hard constraints gets
+
+```
+score = G(m) × A(m)
+```
+
+- `A(m)` is a weighted sum of four normalised factors: quality, cost,
+  latency and load. Weights are chosen by `Objective` and sum to one.
+- `G(m)` is the product of multiplicative factors. v0.1 has one: session
+  affinity. Switching models inside a session costs 15% unless the task
+  type changed.
+
+### Factor normalisation
+
+| Factor | Raw input | Normalised form | Notes |
+|---|---|---|---|
+| Quality | predictor output in [0, 1] | unchanged | `StaticPredictor` looks up `Model.Capabilities[taskType]` |
+| Cost | `inTokens·inPrice + outTokens·outPrice` per million | `minNonZeroCost / cost` | cheapest scores 1, twice as expensive scores 0.5 |
+| Latency | P95 (fallback P50) in ms | `1 / (1 + (lat / median)^k)`, k=2 | median candidate scores 0.5 |
+| Load | `inflight / maxInflight + errorRate` | min-max inverted within the candidate set | idlest scores 1, busiest scores 0 |
+
+A degraded egress network (`NetworkState = NetworkDegraded`) multiplies
+public-cloud latencies by 1.5 before normalisation.
+
+### Missing factors
+
+When a factor's data is missing for a candidate, that factor drops out
+of the weighted sum and the remaining weights are rescaled to sum to
+one. The candidate is neither rewarded nor punished for having no data.
+The exposed `FactorValue.Normalized` for a missing factor is the neutral
+0.5, and `Source` says why:
+
+| Source | Meaning |
+|---|---|
+| `predictor` | quality came from the `QualityPredictor` |
+| `runtime` | latency or load came from the `RuntimeSource` |
+| `static` | all candidates lacked this factor; the neutral or table value was used |
+| `fallback` | the predictor returned an error; `QualityOnMissing` was used |
+| `missing` | this candidate has no data for the factor |
+| `derived` | cost (always computable) or affinity |
+
+### Objectives
+
+| Objective   | Quality | Cost | Latency | Load |
+|-------------|--------:|-----:|--------:|-----:|
+| `balanced`  |    0.40 | 0.20 |    0.25 | 0.15 |
+| `quality`   |    0.75 | 0.05 |    0.10 | 0.10 |
+| `cost`      |    0.20 | 0.60 |    0.10 | 0.10 |
+| `speed`     |    0.25 | 0.10 |    0.55 | 0.10 |
+
+Use `WithObjective` for a preset or `WithWeights` for custom weights.
+Custom weights are normalised to sum to one; negative values count as
+zero.
+
+### Hard constraints
+
+| Constraint       | Rejects when | `Reason` |
+|------------------|---|---|
+| `modality`       | the model lacks a modality the request uses (a zero `Modality` on either side means text) | `modality_unsupported` |
+| `context_window` | `inputTokens + MaxOutputTokens > ContextWindow` (zero window means unlimited) | `context_exceeded` |
+| `tools`          | the request has tools and the model supports none | `tools_unsupported` |
+| `privacy`        | `PrivacyLevel ≥ 1` and the model is `DeploymentCloud` | `privacy_blocked` |
+| `availability`   | the runtime reports the model down or with error rate > 50% | `unavailable` |
+
+Rejected candidates stay in `Decision.Candidates` at the end with
+`Eligible = false` and the first failing constraint in `Reason`. Every
+constraint verdict for every model is also in `Trace.HardConstraints`.
+
+If the runtime snapshot itself is unavailable, `availability` is skipped
+rather than rejecting everything.
+
+## Configuration
+
+```go
+r, err := router.New(
+	router.WithPredictor(p),           // QualityPredictor; without one every model gets QualityOnMissing
+	router.WithRuntime(src),           // RuntimeSource for latency and load
+	router.WithSessionStore(store),    // SessionStore for affinity
+	router.WithRecorder(rec),          // Recorder for decisions and outcomes
+	router.WithTokenEstimator(est),    // used when Request.ContextTokens is 0
+	router.WithObjective(router.ObjectiveCost),
+	router.WithAffinityPenalty(0.85),  // multiplicative cost of switching models in a session
+	router.WithExpectedOutputTokens(512),
+	router.WithQualityOnMissing(0.5),
+	router.WithWeights(router.Weights{Quality: 0.5, Cost: 0.2, Latency: 0.2, Load: 0.1}),
+	router.WithConstraints(c1, c2),    // replace the built-in constraints entirely
+	router.WithExtraConstraints(c),    // appended after the built-in constraints
+)
+```
+
+`New` rejects non-finite or out-of-range floats in the configuration.
+`Route` rejects a pool with `nil` entries, duplicate model IDs or
+negative pricing, and returns `ctx.Err()` if the context is already
+cancelled. Options can also be passed per call to override the router's
+defaults for that one request.
+
+## Quality predictors
+
+`QualityPredictor` is the only part that needs data.
+
+```go
+type QualityPredictor interface {
+	Name() string
+	Predict(ctx context.Context, req *Request, candidates []*Model) (map[string]float64, error)
+}
+```
+
+| Predictor | Needs | Behaviour |
+|---|---|---|
+| `StaticPredictor` | `Model.Capabilities` keyed by task type | Looks up the task's score. With an `Embedder` and `History`, blends in the observed quality of similar past requests: `α·table + (1−α)·history`, where `α = max(0.3, 1 − n/500)` and `n` is the model's total history count |
+
+A predictor error does not fail the request: every candidate falls back
+to `QualityOnMissing` with `Source = fallback`.
+
+Elo-based and dual-tower predictors are planned; see the design
+document.
+
+## Recording outcomes
+
+```go
+rec := router.NewMemoryRecorder(10_000)
+r, _ := router.New(router.WithRecorder(rec))
+
+dec, _ := r.Route(ctx, req, pool)
+// ... call dec.Selected.Model ...
+rec.Record(ctx, dec, &router.Outcome{
+	RequestID: req.ID, ModelID: dec.Selected.Model.ID,
+	ActualQuality: 0.9, Success: true,
+})
+```
+
+`MemoryRecorder` keeps the last N records in process and returns them in
+insertion order. Implement `Recorder` to persist elsewhere.
+
+## Project layout
+
+```
+router.go        core types: Request, Model, Decision, interfaces
+route.go         New, Option functions, Route (the three layers)
+constraint.go    built-in hard constraints
+normalize.go     cost, latency, load and weight normalisation
+score.go         additive and multiplicative scoring, sorting
+predictor.go     StaticPredictor
+calibrate.go     Platt scaling (not yet wired into Router)
+memory.go        in-memory Recorder, SessionStore, RuntimeSource, TokenEstimator
+examples/        runnable examples
+docs/design.md   full design document
+```
+
+## Status
+
+v0.1 implements the three-layer router, the four objectives, the static
+predictor and Platt calibration. 41 test functions (56 cases including
+subtests), 91.7% statement coverage, `-race` clean.
+
+Not yet done: RouterBench evaluation harness, Elo and dual-tower
+predictors, wiring calibration into `Router`, Pareto charts. See
+section 9 of the design document for the full checklist.
+
+## Design document
+
+[`docs/design.md`](docs/design.md) covers goals and scope, the full
+interface, the three decision layers with every fallback, the scoring
+formulas with a worked example (reproduced exactly by the tests), the
+predictor roadmap, evaluation methodology and the factor design
+rationale.
+
+## Contributing
+
+Run `go vet ./...` and `go test -race ./...` before opening a pull
+request. Changes to the scoring formula are considered breaking and
+should be discussed first.
+
+## License
+
+Apache-2.0

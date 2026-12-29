@@ -1,0 +1,786 @@
+# 开源云端 LLM 智能路由算法设计
+
+日期：2026-12-29
+
+仓库定位：一个可嵌入的 Go 库，为每条已到达云端的请求从候选模型中选出一个模型。它不包含网关、协议适配和供应商故障切换，只负责“给定请求和模型池，该用哪个模型”这一步决策，输出排序和理由。网关或 Agent 框架把它作为库引用，用自己的方式执行调用。
+
+本仓库只做云端路由。端侧“请求在本地处理还是上云”的判断是另一个算法，运行在设备上，输出“本地处理”或“交给云端路由器”。两者是上下游关系：
+
+```
+端侧算法（设备上，独立仓库）──判断──► 本地处理
+                                └──► 上云 ──► 本算法（云端路由器）──► 选模型
+```
+
+本算法的输入是已经决定上云的请求，模型池里的模型部署在企业域内或公有云。
+
+## 1. 目标与边界
+
+### 1.1 要解决的问题
+
+一个模型池里有多个模型，价格、延迟和能力各不相同。全用最强模型浪费成本，全用最便宜模型损失质量。路由算法要为每条请求选出一个模型，使得在满足硬约束的前提下，质量、成本、延迟和负载的综合得分最高。
+
+### 1.2 范围内
+
+- 请求级选模：输入请求上下文和模型池，输出按得分排序的候选列表。
+- 硬约束过滤：模态、上下文长度、工具调用、隐私等级、可用性。
+- 软评分：质量预测、成本、延迟、运行状态、会话亲和，归一化后融合为一个得分。
+- 质量预测器的插件式演进：静态能力表、相似度加权 Elo、双塔模型，三者接口相同。
+- 离线评测：复用公开数据集，对比最佳单模型基线，输出质量-成本 Pareto 曲线。
+- 结果反馈：记录每次决策的输入、得分和实际结果，供校准和重训使用。
+- 隐私分级决定请求能否出企业域，这是本算法对端云协同的唯一参与点。
+
+### 1.3 范围外
+
+- 网关职责：鉴权、限流、协议转换、供应商选择与故障切换。
+- 端侧决策：请求是否在本地处理、设备状态判断、离线降级。这些由端侧算法负责。
+- 级联调用、多模型投票、Agent 子任务拆分。算法库只输出排序，调用方可以按排序实现级联。
+- 模型推理本身和模型能力评估。模型能力数据由调用方或离线任务提供。
+
+### 1.4 与现有方案的关系
+
+| 方案 | 做了什么 | 本仓库不照搬的原因 |
+| --- | --- | --- |
+| RouteLLM | 固定强弱两模型，预测强模型获胜概率 | 只解决质量预测一维，且限定二选一 |
+| RouterDC / EmbedLLM | 学习 query 与 model 的表示，多模型选模 | 只解决质量预测一维，需要训练数据 |
+| vLLM semantic-router `multi_factor` | 硬约束 + 质量/延迟/成本/负载线性加权 | 质量分按模型和推理强度查证据表，不按请求内容变化 |
+| ulab-uiuc/LLMRouter | 统一 16 种路由器的数据接口和评测 | 是 Python 研究库，Go 场景不可直接嵌入 |
+
+本仓库的组合方式：采用 vLLM 的多因子加权骨架，把其中静态质量分替换为可插拔的质量预测器，预测器从论文算法中选，并加入乘性因子处理会话亲和。
+
+## 2. 核心接口
+
+### 2.1 数据结构
+
+```go
+// Modality 是模态位掩码，text 固定为 1。
+type Modality uint8
+
+const (
+	ModalityText  Modality = 1 << iota
+	ModalityImage
+	ModalityAudio
+	ModalityVideo
+)
+
+// Message 是对话历史中的一条消息。Content 可以是文本或多模态内容的序列化结果。
+type Message struct {
+	Role    string
+	Content string
+}
+
+// Tool 是请求携带的工具定义。Name 和 Description 用于任务类型判定。
+type Tool struct {
+	Name        string
+	Description string
+	Parameters  json.RawMessage
+}
+
+// Request 是一条待路由的请求。调用方填写它能确定的字段，其余留零值。
+// Modality 为 0 时在 L1 入口处按 ModalityText 处理。
+// PrivacyLevel 为 0 时允许公有云模型，≥ 1 时只允许域内模型，见 6.2 节。
+type Request struct {
+	ID              string
+	SessionID       string
+	Messages        []Message
+	Tools           []Tool
+	TaskType        string
+	Modality        Modality
+	ContextTokens   int
+	PrivacyLevel    int
+	ReasoningEffort string
+	Metadata        map[string]string
+}
+
+// Model 是模型池中的一个候选。
+type Model struct {
+	ID             string
+	Provider       string
+	ContextWindow  int
+	Modalities     Modality
+	SupportsTools  bool
+	Pricing        Pricing
+	Capabilities   map[string]float64
+	Deployment     Deployment
+	MaxOutputTokens int
+	MaxInflight    int
+}
+
+type Pricing struct {
+	InputPerMTok    float64
+	OutputPerMTok   float64
+	Currency        string
+}
+
+// Deployment 是模型的部署位置。端侧模型不进入云端路由器的模型池。
+type Deployment int
+
+const (
+	DeploymentOnPrem Deployment = iota
+	DeploymentCloud
+)
+
+// Router 是算法库的入口。实现必须并发安全。
+type Router interface {
+	Route(ctx context.Context, req *Request, pool []*Model, opts ...Option) (*Decision, error)
+}
+
+// Decision 是一次路由的结果。Candidates 按得分从高到低排列，包含被过滤掉的候选及原因。
+type Decision struct {
+	Selected   *Candidate
+	Candidates []Candidate
+	Trace      Trace
+}
+
+type Candidate struct {
+	Model   *Model
+	Score   float64
+	Factors FactorScores
+	Eligible bool
+	Reason  string
+}
+
+// FactorScores 保存每个因子的原始值和归一化值，用于解释和离线分析。
+type FactorScores struct {
+	Quality  FactorValue
+	Cost     FactorValue
+	Latency  FactorValue
+	Load     FactorValue
+	Affinity FactorValue
+}
+
+type FactorValue struct {
+	Raw        float64
+	Normalized float64
+	Source     string
+}
+
+// Trace 记录决策过程中的中间状态，用于审计和复现。
+type Trace struct {
+	HardConstraints []ConstraintResult
+	Predictor       string
+	Weights         Weights
+	Objective       string
+}
+
+// ConstraintResult 记录一条约束对一个候选的判断。
+type ConstraintResult struct {
+	Model     string
+	Constraint string
+	Passed    bool
+	Reason    string
+}
+
+// ErrNoCandidate 在 L1 过滤后候选集为空时返回。Decision 仍带全部过滤原因。
+var ErrNoCandidate = errors.New("llmrouter: no eligible candidate")
+
+// QualityPredictor 为每个候选模型预测该请求的预期质量，输出范围 [0, 1]。
+// 不同实现（静态表、Elo、双塔）共用此接口，Router 不关心具体算法。
+type QualityPredictor interface {
+	Name() string
+	Predict(ctx context.Context, req *Request, candidates []*Model) (map[string]float64, error)
+}
+
+// Constraint 判断一个候选是否满足硬约束。返回 false 的候选不参与评分。
+type Constraint interface {
+	Name() string
+	Check(req *Request, model *Model, runtime *RuntimeSnapshot) (bool, string)
+}
+
+// RuntimeSource 提供模型池的实时状态。实现可以来自 Prometheus、Redis 或进程内指标。
+type RuntimeSource interface {
+	Snapshot(ctx context.Context, modelIDs []string) (*RuntimeSnapshot, error)
+}
+
+type ModelState struct {
+	Inflight        int
+	P50LatencyMs    float64
+	P95LatencyMs    float64
+	ErrorRate       float64
+	Available       bool
+	CacheHitRatio   float64
+	CollectedAt     time.Time
+}
+
+// NetworkState 描述企业出口网络状态，影响公有云模型的延迟归一化。
+type NetworkState int
+
+const (
+	NetworkOnline   NetworkState = iota
+	NetworkDegraded
+)
+
+type RuntimeSnapshot struct {
+	ModelStates  map[string]ModelState
+	NetworkState NetworkState
+}
+
+// SessionTurn 是会话上一轮的路由记录，用于会话亲和。
+type SessionTurn struct {
+	ModelID  string
+	TaskType string
+}
+
+// SessionStore 返回某个会话上一轮的路由记录，用于会话亲和。
+type SessionStore interface {
+	LastTurn(ctx context.Context, sessionID string) (turn SessionTurn, ok bool, err error)
+}
+
+// TokenEstimator 在 Request.ContextTokens 为 0 时估算输入 token 数。
+type TokenEstimator interface {
+	Estimate(req *Request) (inputTokens int, err error)
+}
+
+// Embedder 为请求生成向量。仓库不绑定具体实现，由调用方注入。
+type Embedder interface {
+	Embed(ctx context.Context, text string) ([]float32, error)
+}
+
+// TaskClassifier 在 Request.TaskType 为空时推断任务类型。
+type TaskClassifier interface {
+	Classify(req *Request) (taskType string, confidence float64, err error)
+}
+
+// Evaluator 为一次调用结果给出 [0, 1] 的质量分，供 Recorder 回写。
+type Evaluator interface {
+	Evaluate(ctx context.Context, req *Request, output string) (quality float64, err error)
+}
+```
+
+### 2.2 配置
+
+```go
+// Weights 是加性部分的权重。构造时归一化到和为 1，负值视为 0。
+type Weights struct {
+	Quality  float64
+	Cost     float64
+	Latency  float64
+	Load     float64
+}
+
+// Objective 是一组预设权重。调用方也可以直接传 Weights。
+type Objective string
+
+const (
+	ObjectiveBalanced Objective = "balanced"
+	ObjectiveQuality  Objective = "quality"
+	ObjectiveCost     Objective = "cost"
+	ObjectiveSpeed    Objective = "speed"
+)
+
+// Config 是 Router 的完整配置。
+type Config struct {
+	Predictor           QualityPredictor
+	Constraints         []Constraint
+	Runtime             RuntimeSource
+	SessionStore        SessionStore
+	AffinityPenalty     float64        // 切换模型时的乘性惩罚，默认 0.85
+	ExpectedOutputTokens int           // 成本估算用，默认 512
+	TokenEstimator      TokenEstimator // ContextTokens 为 0 时使用
+	QualityOnMissing    float64        // 所有候选质量分都缺失时的统一取值，默认 0.5
+}
+
+type Option func(*Config)
+```
+
+### 2.3 输入校验
+
+`New` 和 `Route` 在入口处拒绝以下输入，返回 `error` 而不是静默修正：
+
+| 位置 | 检查 | 错误 |
+| --- | --- | --- |
+| `New` / `Route` | `AffinityPenalty` 不在 (0, 1]，或为 NaN/Inf | 配置错误 |
+| `New` / `Route` | `QualityOnMissing` 不在 [0, 1]，或为 NaN | 配置错误 |
+| `New` / `Route` | `Weights` 任一字段为 NaN/Inf | 配置错误 |
+| `Route` | `pool` 中含 `nil` 元素 | `pool[i] is nil` |
+| `Route` | `pool` 中有重复 `Model.ID` | `duplicate model id` |
+| `Route` | 任一 `Model.Pricing` 为负 | `negative pricing` |
+| `Route` | `ctx` 已取消 | 原样返回 `ctx.Err()` |
+
+`Weights` 的负值不报错，构造时按 0 处理后再归一化。
+
+## 3. 决策流程
+
+路由分为三层，顺序固定。上一层的结果是下一层的输入，任一层的异常都有明确的兜底行为。
+
+```
+请求 req, 模型池 pool
+   │
+   ▼
+L1 硬约束过滤  ──►  候选集 C。为空时按 3.4 节兜底。
+   │
+   ▼
+L2 软评分      ──►  对每个 m ∈ C 计算 score(m | req)，按得分排序。
+   │
+   ▼
+L3 输出与反馈  ──►  返回 Decision；调用方执行后回写 Outcome，供校准与重训。
+```
+
+### 3.1 L1：硬约束过滤
+
+硬约束只做通过或不通过的判断，不产生分数。内置约束如下，调用方可以用 `Constraint` 接口追加。
+
+| 约束 | 判断条件 | 不通过时的 Reason |
+| --- | --- | --- |
+| `modality` | `req.Modality` 为 0 时先置为 `ModalityText`，再判断 `req.Modality &^ model.Modalities == 0` | `modality_unsupported` |
+| `context_window` | `estimatedInputTokens + MaxOutputTokens ≤ model.ContextWindow` | `context_exceeded` |
+| `tools` | `len(req.Tools) > 0` 时要求 `model.SupportsTools` | `tools_unsupported` |
+| `privacy` | 按 6.2 节分级表：`PrivacyLevel ≥ 1` 时排除 `DeploymentCloud` | `privacy_blocked` |
+| `availability` | `RuntimeSource.Snapshot` 成功时：`Available == false` 或 `ErrorRate > 0.5`；Snapshot 报错时跳过本约束 | `unavailable` |
+
+约束按上表顺序执行，任一不通过即停止，`Reason` 记录第一条不通过的约束名。`Trace.HardConstraints` 保存所有候选的所有约束结果，便于排查“为什么模型 X 没被选中”。
+
+Snapshot 报错时跳过 `availability` 约束而不是把全部候选视为不可用，是因为运行时状态源故障不应导致路由整体失败；此时 L2 的负载和延迟分按 3.4 节取 0.5，`Source` 标记为 `missing`。
+
+### 3.2 L2：软评分
+
+对候选集 C 中的每个模型 m，计算：
+
+```
+score(m | req) = G(m | req) × A(m | req, C)
+```
+
+- `A` 是加性部分，由质量、成本、延迟、负载四个因子加权求和，取值范围 [0, 1]。
+- `G` 是乘性部分，由会话亲和等“一票否决或明显惩罚”的因子相乘，取值范围 [0, 1]，缺省为 1。
+
+两者分开的原因：加性因子之间可以互相补偿（贵一点但质量高是合理的），乘性因子不应该被补偿（换了模型丢掉上下文，不能用“便宜”来抵消）。
+
+### 3.3 L3：输出与反馈
+
+`Decision.Candidates` 包含模型池中的全部模型，按得分降序，被过滤的候选排在最后并标记 `Eligible = false`。调用方拿到 `Selected` 执行调用，调用完成后通过 `Recorder` 回写结果：
+
+```go
+type Outcome struct {
+	RequestID     string
+	ModelID       string
+	ActualQuality float64   // 由调用方的评估器给出，[0, 1]
+	ActualCost    float64
+	ActualLatencyMs float64
+	Success       bool
+}
+
+type Recorder interface {
+	Record(ctx context.Context, decision *Decision, outcome *Outcome) error
+}
+```
+
+`Recorder` 的默认实现是进程内环形缓冲，供校准器读取。生产环境可以换成写 PostgreSQL 或 Kafka 的实现。回写的数据包含当时的 `FactorScores`，这是校准和重训的唯一数据来源。
+
+### 3.4 兜底行为
+
+| 情形 | 行为 |
+| --- | --- |
+| L1 后候选集为空 | 返回 `ErrNoCandidate`，`Decision.Candidates` 仍带全部过滤原因 |
+| 质量预测器报错 | 该候选的质量因子不参与评分，其余因子的权重按比例重新归一化，`Source` 标记为 `fallback`。所有候选都缺失时才退化为 `QualityOnMissing = 0.5` |
+| 运行时状态取不到 | 该候选的负载和延迟因子不参与评分，其余因子权重重新归一化，`Source` 标记为 `missing`。所有候选都缺失时负载和延迟分取 0.5 |
+| 候选集只有 1 个模型 | 跳过评分直接返回，`Score = 1`，`Reason = single_candidate` |
+| 所有候选得分相同 | 按成本升序选最便宜的，`Reason = tie_break_cost` |
+
+“因子不参与、权重重新归一化”的规则：若候选 m 有因子集合 F 缺失，则 `A(m) = Σ_{j ∉ F} w_j · n_j(m) / Σ_{j ∉ F} w_j`。这样缺失数据的模型不会因为取了默认值而被系统性高估或低估。当所有候选在同一因子上都缺失时，该因子对所有候选无区分度，直接取 0.5 即可。
+
+## 4. 评分公式
+
+v0.1 使用 4 个加性因子和 1 个乘性因子。为什么是这 5 个而不是更多，哪些信号被合并了，哪些信号刻意没有用，见第 12 节。
+
+### 4.1 加性部分
+
+```
+A(m | req, C) = w_q · q̂(m | req) + w_c · n_cost(m | req, C) + w_l · n_lat(m, C) + w_load · n_load(m, C)
+```
+
+权重 `w_*` 非负且和为 1。四个归一化因子都在 [0, 1]，且都是“越大越好”。
+
+### 4.2 乘性部分
+
+```
+G(m | req) = g_affinity(m | req)
+```
+
+| 因子 | 取值 | 说明 |
+| --- | --- | --- |
+| `g_affinity` | 会话上一轮用的是 m，或任务类型与上一轮不同：1.0；不是 m：`AffinityPenalty`（默认 0.85）；新会话：1.0 | 换模型意味着丢失服务端 KV cache 和对话风格一致性。任务切换时上一轮的上下文价值降低，不惩罚换模型。`turn.TaskType` 为空时视为任务类型相同，只按上一轮模型是否为 m 判断 |
+
+v0.1 只有这一个乘性因子。隐私、模态等硬约束放在 L1，不在这里用接近 0 的权重模拟。后续版本可能增加缓存命中、区域亲和等乘性因子，见第 12 节。
+
+### 4.3 归一化函数
+
+每个因子先把原始值映射到 [0, 1]，再进入加权。归一化函数分两类：**有界压缩函数**用于有天然上界或希望压制极端值的信号；**候选集内相对归一化**用于只有相对意义的信号。
+
+#### 4.3.1 质量预测 q̂
+
+预测器直接输出 [0, 1]，不再二次归一化。预测器自身的输出校准见 5.4 节。
+
+#### 4.3.2 成本
+
+原始成本按 token 估算：
+
+```
+cost(m | req) = inTokens · Pricing.InputPerMTok / 1e6 + outTokens · Pricing.OutputPerMTok / 1e6
+```
+
+`inTokens` 取 `req.ContextTokens`，为 0 时由 `TokenEstimator` 估算；`outTokens` 取 `Config.ExpectedOutputTokens`。价格使用线性压缩，以候选集中的最低成本为基准：
+
+```
+n_cost(m, C) = min(1, cost_min(C) / cost(m))        当 cost(m) > 0
+             = 1                                      当 cost(m) == 0
+```
+
+`cost_min(C)` 是候选集中最小的非零成本。所有候选成本都为 0 时，全部 `n_cost = 1`。`Config` 构造时校验所有 `Pricing` 字段非负，负值返回错误。
+
+缓存折扣价格 v0.1 不计入，见 12.1 节。
+
+选择线性比值而不是 min-max 的原因：min-max 在候选集只有两个模型且价格接近时会把差异放大到 0 和 1，而比值法保持“贵一倍就得 0.5”的稳定语义。
+
+#### 4.3.3 延迟
+
+延迟使用有界压缩函数，形式参考 scooper 新闻排序中的时间衰减因子：
+
+```
+n_lat(m, C) = 1 / (1 + (lat(m) / lat_ref(C))^k)
+```
+
+- `lat(m)` 取 `P95LatencyMs`，缺失时取 `P50LatencyMs`，再缺失按 3.4 节处理。
+- `lat_ref(C)` 取候选集中 `lat(m)` 的中位数，保证归一化结果对候选集的整体快慢不敏感，只反映相对差异。
+- `lat_ref(C) == 0` 时所有候选 `n_lat = 1`。
+- `k` 控制曲线陡峭程度，默认 2。`k` 越大，比中位数慢的模型惩罚越重。
+
+这个函数把中位数模型锚定在 0.5：比它快 2 倍得 0.8，慢 2 倍得 0.2。在 `speed` 预设下（`w_l = 0.55`），中位数模型仅延迟一项就比快 2 倍的模型少约 0.17 分，这是有意的：速度优先时中位数不够快。
+
+#### 4.3.4 负载
+
+负载是运行状态的综合指标，先合成一个 [0, ∞) 的原始值，再做候选集内 min-max 反转：
+
+```
+load_raw(m) = inflight(m) / max_inflight(m) + error_rate(m)
+n_load(m, C) = 1 - (load_raw(m) - min) / (max - min)      当 max > min
+             = 0.5                                           当 max == min
+```
+
+`max_inflight(m)` 取 `model.MaxInflight`，为 0 时取候选集中的最大 `inflight`。min-max 反转的性质是候选集中最忙的模型必得 0、最闲的必得 1，即使它们的实际负载差距很小。这是有意为之：负载因子只用来区分相对忙碌程度，绝对负载由 L1 的 `availability` 约束处理。
+
+`CacheHitRatio` 暂不进入负载，作为会话亲和的参考数据记录在 `FactorScores` 中。
+
+### 4.4 权重预设
+
+| Objective | w_q | w_c | w_l | w_load |
+| --- | --- | --- | --- | --- |
+| `balanced` | 0.40 | 0.20 | 0.25 | 0.15 |
+| `quality` | 0.75 | 0.05 | 0.10 | 0.10 |
+| `cost` | 0.20 | 0.60 | 0.10 | 0.10 |
+| `speed` | 0.25 | 0.10 | 0.55 | 0.10 |
+
+这组数值是初始值，需要用 7.3 节的离线评测调整。开源仓库发布前应给出每个预设对应的 Pareto 曲线。
+
+### 4.5 完整计算示例
+
+候选集 C = {A, B, C}，Objective = balanced，会话上一轮使用 B，`AffinityPenalty = 0.85`。
+
+| 模型 | q̂ | cost ($/1k tok) | P95 (ms) | inflight/max | error | g_affinity |
+| --- | --- | --- | --- | --- | --- | --- |
+| A | 0.90 | 0.030 | 1200 | 0.3 | 0.01 | 0.85 |
+| B | 0.82 | 0.010 | 800 | 0.6 | 0.02 | 1.00 |
+| C | 0.70 | 0.004 | 500 | 0.2 | 0.00 | 0.85 |
+
+归一化：
+
+- `n_cost`：min = 0.004，A = 0.133，B = 0.400，C = 1.000
+- `n_lat`：lat_ref = 800，A = 1/(1+(1.5)²) = 0.308，B = 0.500，C = 1/(1+(0.625)²) = 0.719
+- `load_raw`：A = 0.31，B = 0.62，C = 0.20；min = 0.20，max = 0.62；`n_load`：A = 0.738，B = 0.000，C = 1.000
+
+加性部分 A(m)：
+
+- A：0.4×0.90 + 0.2×0.133 + 0.25×0.308 + 0.15×0.738 = 0.360 + 0.027 + 0.077 + 0.111 = 0.575
+- B：0.4×0.82 + 0.2×0.400 + 0.25×0.500 + 0.15×0.000 = 0.328 + 0.080 + 0.125 + 0.000 = 0.533
+- C：0.4×0.70 + 0.2×1.000 + 0.25×0.719 + 0.15×1.000 = 0.280 + 0.200 + 0.180 + 0.150 = 0.810
+
+最终得分：
+
+- A：0.85 × 0.575 = 0.489
+- B：1.00 × 0.533 = 0.533
+- C：0.85 × 0.810 = 0.689
+
+选择 C。这个例子说明三点：C 虽然质量预测最低，但成本和负载优势明显；B 的会话亲和让它超过 A；乘性因子在候选接近时能改变排序。
+
+## 5. 质量预测器
+
+质量预测器回答“模型 m 对请求 req 能答多好”，输出 [0, 1]。它是整个算法里唯一需要训练数据的部分，也是开源后最能体现差异化的部分。三种实现共用 `QualityPredictor` 接口，按数据积累程度逐级切换，外层评分公式不变。
+
+### 5.1 阶段一：静态能力表 + 相似请求
+
+冷启动时没有任何 (请求, 模型, 结果) 数据，只能依赖离线基准。
+
+**输入**：调用方提供一张能力表 `Capabilities map[string]float64`，键是任务类型（如 `code`、`math`、`summary`、`chat`），值是归一化到 [0, 1] 的基准分。
+
+**流程**：
+
+1. 任务类型判定。`req.TaskType` 非空时直接使用；为空时用 `TaskClassifier` 推断，默认实现是基于关键词和结构的规则分类器，可替换为小模型分类器。
+2. 查表得到 `base = model.Capabilities[taskType]`，缺失时取所有任务类型的均值，再缺失取 0.5。
+3. 若有历史数据，用请求 embedding 找最近的 K 条历史请求，按相似度加权修正：
+
+```
+q̂(m | req) = α · base(m) + (1 - α) · Σ_i sim(req, x_i) · s_i(m) / Σ_i sim(req, x_i)
+```
+
+`s_i(m)` 是历史请求 `x_i` 在模型 m 上的实际得分。参数取值：
+
+- `K = 32`。相似请求按 cosine 相似度取前 K 条，不足 K 条时用全部。
+- `α = max(0.3, 1 - n / 500)`，`n` 是模型 m 上的历史记录数。前 500 条记录内以静态表为主，之后逐渐转向历史数据。
+- `Σ_i sim(req, x_i) ≤ 0` 时（相似度全为 0 或负），跳过修正，直接 `q̂ = base(m)`。
+- `sim` 使用 cosine 相似度，只取正值参与加权。
+
+**参考**：Avengers 的聚类型路由（离线聚类 → 每个 cluster 统计模型得分 → 在线查表）是同一思想的简化版。
+
+### 5.2 阶段二：相似度加权 Elo
+
+积累了几百条成对偏好数据后（“对请求 x，模型 A 的回答比 B 好”），切换到相似度加权 Elo。
+
+**训练**：对每条偏好记录 (x, winner, loser)，用 Bradley-Terry 模型通过逻辑回归拟合全局 Elo 分：
+
+```
+P(A 胜 B | x) = 1 / (1 + 10^((R_B - R_A) / 400))
+```
+
+**预测**：
+
+```
+R_m(req) = BradleyTerryFit(battles, weights_i = sim(req, x_i))
+q̂(m | req) = σ(R_m(req) / 400)
+```
+
+即对当前请求，用它与每条历史请求的相似度作为样本权重，重新做一次加权 Bradley-Terry 拟合，得到请求相关的 Elo 分，再用 sigmoid 映射到 [0, 1]。相似度为 0 或负的记录不参与拟合；参与拟合的记录少于 10 条时退回阶段一。
+
+这样做与 RouteLLM `sw_ranking` 的做法一致：相似度是拟合的样本权重，不是对全局 Elo 分做加权平均。若对所有历史请求拟合开销过大，可以按任务类型分桶，只对同桶内的记录做加权拟合。
+
+**参考**：RouteLLM 的 `sw_ranking` 路由器。区别在于 RouteLLM 只在两个模型间做选择，本仓库对每个候选独立计算。
+
+### 5.3 阶段三：双塔模型
+
+数据量到上千条后，训练 query encoder 和 model embedding 的双塔模型：
+
+```
+q̂(m | req) = σ( MLP([E(req); P(m); E(req) ⊙ P(m)] ) )
+```
+
+`E(req)` 是请求 embedding（可以冻结，只训 P 和 MLP），`P(m)` 是可学习的模型向量。训练目标是让 `q̂` 逼近实际得分（回归）或成对偏好（对比学习）。
+
+**参考**：RouterDC 的双对比学习、RouteLLM 的矩阵分解、EmbedLLM 的模型表示学习。本仓库的实现只做最小版本：冻结的 embedding + 可学习的 model embedding + 两层 MLP，训练代码用 Python 写在 `training/` 目录，导出权重为纯 Go 可读的 JSON，由 Go 侧加载推理。不引入 ONNX 运行时，以保持零第三方依赖。
+
+### 5.4 校准
+
+预测器的输出经常过于自信或过于保守。校准层放在预测器之后、评分之前，只做单调映射：
+
+```
+q̂_cal = 1 / (1 + exp(-(a · q̂ + b)))     （Platt scaling）
+```
+
+`a`、`b` 由离线任务用 `Recorder` 收集的 (q̂, y) 对做逻辑回归得到，按模型分桶。`y` 是二值化的质量结果：`ActualQuality ≥ 0.5` 记为 1，否则为 0。校准参数随模型池版本一起发布，`Trace.Predictor` 记录使用的校准版本。
+
+数据不足 100 条时跳过校准，直接使用原始 `q̂`。
+
+v0.1 实现状态：`Calibration` 类型和 `FitCalibration` 已实现并有测试，但 `Router` 尚未接入校准步骤，`Config` 没有 `Calibration` 字段。接入前预测器输出直接进入评分。
+
+## 6. 部署位置与隐私分级
+
+云端路由器的模型池有两类部署位置：企业域内（`DeploymentOnPrem`）和公有云（`DeploymentCloud`）。端侧模型不进入模型池，由端侧算法管理。本节说明这两类模型在延迟和隐私上的差异如何进入算法。
+
+### 6.1 延迟构成
+
+| 部署位置 | 延迟构成 | `P95LatencyMs` 的来源 |
+| --- | --- | --- |
+| OnPrem | 内网 RTT + 推理时间 | 网关上报 |
+| Cloud | 出口 RTT + 排队 + 推理时间 | 网关上报 |
+
+两类模型的延迟统一用 4.3.3 节的压缩函数归一化，不按部署位置区分。域内模型通常没有排队但算力有限，公有云模型排队波动大，两者用同一个中位数基准比较。
+
+### 6.2 隐私分级
+
+`PrivacyLevel` 的语义由调用方定义，本仓库只约定两档阈值：
+
+| PrivacyLevel | 允许的部署位置 |
+| --- | --- |
+| 0 | OnPrem、Cloud |
+| ≥ 1 | OnPrem |
+
+调用方可以把“含客户姓名”或“含身份证号”映射为 1。约束在 L1 执行，不参与评分。这是本算法对端云协同的唯一参与点：请求一旦到达云端路由器，只能保证它不出企业域，不能保证它不离开设备。
+
+### 6.3 出口网络状态
+
+`RuntimeSnapshot.NetworkState` 取 `NetworkOnline` 或 `NetworkDegraded`。`NetworkDegraded` 时公有云模型的 `P95LatencyMs` 乘以 1.5 再进入归一化，不直接过滤。这样出口波动时公有云模型仍有被选中的可能，但会偏向域内模型。设备是否联网由端侧算法判断，不在本算法范围内。
+
+## 7. 评测
+
+### 7.1 数据
+
+| 数据集 | 内容 | 用途 |
+| --- | --- | --- |
+| RouterBench | 8 个数据集 × 11 个模型的 (请求, 模型, 得分) | 离线评测阶段一、二 |
+| LLMRouterBench | 21 个数据集 × 33 个模型，40 万条 | 离线评测阶段三，按难度分层 |
+| 自采数据 | `Recorder` 回写的真实数据 | 校准和最终权重调整 |
+
+公开数据集只包含公有云模型，没有企业域内模型。域内模型的评测数据需要自采，至少覆盖 3 类任务。
+
+### 7.2 基线
+
+| 基线 | 说明 |
+| --- | --- |
+| 最强单模型 | 模型池中基准分最高的模型，全部请求都发给它 |
+| 最便宜单模型 | 全部请求发给价格最低的模型 |
+| 随机 | 均匀随机选候选 |
+| 静态质量表 | vLLM `multi_factor` 的简化版：质量分按任务类型查表，不随请求变化 |
+
+### 7.3 指标
+
+| 指标 | 定义 | 目标 |
+| --- | --- | --- |
+| 平均质量 | 所有请求的实际得分均值 | 不低于最强单模型的 95% |
+| 成本 | 总花费 / 请求数 | 低于最强单模型 |
+| P95 延迟 | 决策 + 推理的端到端 P95 | 不高于最强单模型 |
+| Pareto 面积 | 质量-成本曲线下面积 | 大于静态质量表基线 |
+| 路由开销 | 单次 `Route()` 调用的耗时 | P99 < 5 ms（不含 embedding 计算） |
+
+评测输出一张质量-成本散点图，每个基线和每个 `Objective` 预设各一个点，本算法的目标是在同等质量下成本更低，或在同等成本下质量更高。
+
+### 7.4 评测流程
+
+1. 加载公开数据集，按模型 ID 对齐到本仓库的 `Model` 结构。
+2. 用数据集的 70% 训练预测器（阶段二、三），30% 测试。
+3. 对每个 `Objective` 预设跑一遍 `Route()`，记录每个请求的选择和得分。
+4. 查表得到被选模型在该请求上的实际得分，汇总 7.3 节的指标。
+5. 输出对比表和 Pareto 图。
+
+评测脚本放在 `eval/` 目录，用 Go 写，可以直接 `go run ./eval`。
+
+## 8. 仓库结构
+
+```
+llm-router/
+├── go.mod
+├── LICENSE                  # Apache-2.0
+├── README.md
+├── router.go                # Router 接口、Config、Option
+├── route.go                 # Route() 主流程：L1 → L2 → L3
+├── constraint.go            # 内置硬约束
+├── score.go                 # A(m)、G(m)、权重预设
+├── normalize.go             # 4.3 节的归一化函数
+├── predictor.go             # QualityPredictor 接口
+├── predictor/
+│   ├── static.go            # 阶段一
+│   ├── elo.go               # 阶段二
+│   └── dual_tower.go        # 阶段三，加载导出权重
+├── calibrate.go             # Platt scaling
+├── runtime.go               # RuntimeSource、RuntimeSnapshot
+├── session.go               # SessionStore
+├── record.go                # Recorder、Outcome
+├── tokenize.go              # TokenEstimator
+├── doc.go
+├── eval/
+│   ├── main.go              # 7.4 节的评测流程
+│   ├── dataset_routerbench.go
+│   ├── dataset_llmrouterbench.go
+│   └── report.go            # 对比表和 Pareto 图
+├── training/                # Python，只用于阶段三
+│   ├── train_dual_tower.py
+│   └── export_weights.py
+└── _examples/
+    └── gateway/main.go      # 在 OpenAI 兼容网关中接入的最小示例
+```
+
+依赖：只使用标准库。embedding 计算通过 `Embedder` 接口由调用方注入，仓库本身不绑定任何 embedding 服务。`Embedder`、`TokenEstimator`、`SessionStore` 等接口定义见 2.1 节。
+
+### 8.1 版本与兼容性
+
+- 模块路径 `github.com/<org>/llm-router`，Go 版本跟随最近两个正式发布版。
+- v1 之前 API 可能变动，每次变动在 CHANGELOG 中记录迁移方式。
+- `Decision`、`Candidate`、`FactorScores`、`FactorValue`、`Trace`、`ConstraintResult` 是下游最常解析的结构，字段只增不改不删；新增字段必须有零值语义。
+- `Config` 不直接暴露给下游构造，统一通过 `Option` 函数设置，新增配置项不破坏已有调用。
+- `ErrNoCandidate` 是唯一会向调用方返回的库内错误，用 `errors.Is` 判断。其他错误包裹后返回。
+- 评分公式的任何改动都算主版本变更，因为会改变同一输入下的选模结果。
+
+## 9. 实施顺序
+
+| 步骤 | 内容 | 验收 |
+| --- | --- | --- |
+| 1 | 接口定义、`Config`、`Option`、内置约束 | ✅ 单元测试覆盖每条约束的通过和不通过 |
+| 2 | 归一化函数和评分公式 | ✅ 单元测试覆盖 4.5 节的示例，结果一致 |
+| 3 | 静态能力表预测器 | ✅ 预测器已实现；评测流程待接 RouterBench |
+| 4 | 相似度加权 Elo 预测器 | 未开始 |
+| 5 | 校准层 | ✅ `Calibration` 和 `FitCalibration` 已实现并有 Brier score 测试；未接入 `Router` |
+| 6 | 双塔预测器和训练脚本 | 质量指标高于 Elo 预测器 |
+| 7 | 隐私分级约束和出口网络状态 | ✅ `PrivacyLevel ≥ 1` 时只返回域内模型；`NetworkDegraded` 时公有云模型延迟分下降 |
+| 8 | README、示例、Pareto 图 | 外部用户按 README 可在 10 分钟内跑通 |
+
+步骤 1、2、5（部分）和 7 已完成。步骤 3 的评测流程和步骤 8 的 Pareto 图是开源发布前的剩余工作。
+
+## 10. 风险与未决问题
+
+| 问题 | 影响 | 处理 |
+| --- | --- | --- |
+| 公开数据集不含域内模型 | 域内模型的质量预测缺少训练数据 | 自采数据，先覆盖 3 类任务 |
+| 质量预测器换模型池后失效 | 新模型没有 Elo 分或 embedding | 新模型走阶段一的静态表，积累数据后再切换 |
+| 权重预设缺少依据 | 4.4 节的数值是经验值 | 用 7.4 节的评测调整，发布前给出每个预设的 Pareto 点 |
+| 延迟归一化的 `k` 值 | 影响慢模型的惩罚力度 | 在评测中对 k ∈ {1, 2, 3} 做敏感性分析 |
+| LLM-as-judge 的评分偏差 | 自采数据的质量分不可靠 | 用多个 judge 取中位数，抽样人工核对 |
+
+## 11. 参考资料
+
+- RouteLLM: Learning to Route LLMs with Preference Data. <https://arxiv.org/abs/2406.18665>
+- Hybrid LLM: Cost-Efficient and Quality-Aware Query Routing. <https://arxiv.org/abs/2404.14618>
+- RouterDC: Query-Based Router by Dual Contrastive Learning. <https://arxiv.org/abs/2409.19886>
+- EmbedLLM: Learning Compact Representations of Large Language Models. <https://arxiv.org/abs/2410.02223>
+- A Unified Approach to Routing and Cascading for LLMs. <https://arxiv.org/abs/2410.10347>
+- RouterBench: A Benchmark for Multi-LLM Routing System. <https://arxiv.org/abs/2403.12031>
+- Learning to Route LLMs from Bandit Feedback (BaRP). <https://arxiv.org/abs/2510.07429>
+- vLLM semantic-router `multi_factor` selector. <https://github.com/vllm-project/semantic-router/blob/main/src/semantic-router/pkg/selection/multi_factor.go>
+- ulab-uiuc/LLMRouter. <https://github.com/ulab-uiuc/LLMRouter>
+- 项目内调研笔记：`_knowledge_base/research-云端智能路由算法-20261210.md`、`docs/端云协同与模型路由调研.md`
+
+## 12. 因子设计说明
+
+### 12.1 工业方案列出的信号与本仓库的因子
+
+OpenRouter Auto Router 和 vLLM semantic-router 的公开材料中出现的路由信号有十几个：任务类型、难度、视觉、代码、推理收益、输入价格、输出价格、缓存折扣、TTFT、TPOT、P95 延迟、负载、KV 压力、队列长度、可用性、缓存命中、上下文连续性等。这些是原始信号，不是相互独立的维度。按信息来源归类后只有 5 类，本仓库每类对应一个因子或一条约束：
+
+| 类别 | 包含的原始信号 | 本仓库的处理 |
+| --- | --- | --- |
+| 能力匹配 | 任务类型、难度、视觉、代码、推理收益、基准分 | 合并为质量预测 `q̂` 一个因子，由预测器内部使用这些信号 |
+| 成本 | 输入价格、输出价格、缓存折扣 | 合并为成本因子，缓存折扣 v0.1 不计入 |
+| 延迟 | TTFT、TPOT、端到端 P95 | 合并为一个延迟因子，v0.1 取端到端 P95；TTFT 和 TPOT 的区分见 12.4 |
+| 容量 | 负载、KV 压力、队列长度、可用性、headroom | 负载进入负载因子，可用性进入 L1 硬约束；KV 压力、队列长度、headroom 与并发数高度共线，由并发数代表，v0.1 不单独采集 |
+| 会话 | 缓存命中、上下文连续性、任务是否切换 | 合并为会话亲和因子，缓存命中率 v0.1 只记录不评分，任务切换时取消亲和惩罚 |
+
+vLLM `multi_factor` 也是这样处理的：它的配置里有 `KVPressure`、`Headroom`、`Queue`、`CacheAffinity` 四个权重字段，但代码在构造时把这四个权重置零，只有质量、延迟、成本、负载四个参与打分。
+
+### 12.2 为什么不把每个信号都作为独立因子
+
+- **共线性**。KV 压力、队列长度、并发数高度相关，同时进入加性公式会让“忙”这件事被重复计算，权重失去意义。
+- **误差叠加**。难度、推理收益这类信号本身需要一个小模型预测，它们的误差会叠加到主公式里。放进 `q̂` 预测器内部，至少可以让预测器的训练目标统一吸收这部分误差。
+- **调参不可控**。4 个权重可以在 Pareto 曲线上调出来，十几个权重的组合空间无法靠人工调优。
+- **可解释性**。用户问“为什么选了模型 B”，回答“质量 0.32 + 成本 0.08 + 延迟 0.13 + 负载 0.05”很清楚，十几项相加没人看得懂。
+
+### 12.3 什么时候应该增加因子
+
+一个信号满足以下任一条件时，值得提升为独立因子：
+
+1. **不能被现有因子表达**。例如以后支持多区域部署，“区域亲和”是独立于质量和成本的维度。
+2. **数据源和刷新机制不同**。价格表按月更新，负载按秒采样，两者的采集方式和失效节奏不同，所以必须分开。
+3. **业务需要单独控制**。如果产品要求可以单独关闭缓存亲和性，它必须是独立因子。
+
+每增加一个因子都要回答两个问题：它与现有因子的相关系数是多少？加入后 Pareto 曲线有没有变好？两个答案都不理想时不要加。
+
+### 12.4 刻意没有作为独立因子的信号
+
+| 信号 | 处理方式 | 原因 |
+| --- | --- | --- |
+| 推理强度 | 通过 `Request.ReasoningEffort` 传入，作为预测器的输入特征 | 它是调用方显式传的参数，不是模型属性，所以不单独设权重 |
+| TTFT 与 TPOT 分开 | 合并为一个延迟因子 | 只对流式场景有意义，v0.1 不区分 |
+| 缓存命中率 | 记录在 `FactorScores`，不评分 | 与会话亲和高度相关，v0.2 考虑提升为乘性因子 |
+| 模型新鲜度、供应商偏好 | 不进入算法 | 是运维策略，放在网关配置 |
+
+### 12.5 演进路径
+
+| 版本 | 因子数 | 变化 |
+| --- | --- | --- |
+| v0.1 | 4 加性 + 1 乘性 | 质量、成本、延迟、负载 + 会话亲和 |
+| v0.2 | 4 加性 + 2 乘性 | 缓存命中率提升为乘性因子。触发条件：12.3 节评估通过，且 `Recorder` 数据显示缓存命中率与 `g_affinity` 的相关系数低于 0.5 |
+| v0.3 | 按需 | 多区域部署时增加区域亲和乘性因子 |
+
+每次增加因子都按 12.3 节的标准评估，并更新 7.3 节的评测结果。
