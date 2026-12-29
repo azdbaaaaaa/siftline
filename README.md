@@ -20,6 +20,11 @@ request ──► hard constraints ──► soft scoring ──► ranked candi
 - **Cloud-only**: the on-device "should this go to the cloud at all"
   decision belongs to a separate edge router.
 
+It is a library, not a gateway. Authentication, rate limiting, protocol
+translation and provider fail-over stay in the caller; `llm-router`
+answers one question: given this request and these models, which one
+should handle it, and why.
+
 ## Install
 
 ```
@@ -99,6 +104,13 @@ go run ./examples/gateway
 
 ## How scoring works
 
+Routing runs in three layers. Hard constraints remove models that cannot
+serve the request at all; they never produce a score. Soft scoring
+normalises the remaining candidates' quality, cost, latency and load into
+one value each. Multiplicative penalties then adjust that value for
+things that should not be traded off against price, such as losing the
+conversation's KV cache by switching models.
+
 Each candidate that passes the hard constraints gets
 
 ```
@@ -110,6 +122,14 @@ score = G(m) × A(m)
 - `G(m)` is the product of multiplicative factors. v0.1 has one: session
   affinity. Switching models inside a session costs 15% unless the task
   type changed.
+
+Additive and multiplicative parts are kept separate on purpose. A model
+that is more expensive but better can legitimately win, so cost and
+quality belong in the same weighted sum. Switching models mid-session
+drops cached context and changes conversational style; that is not
+something a lower price should be able to compensate for, so it
+multiplies instead of adding. The same reasoning puts privacy in the
+hard-constraint layer: "contains an ID number" is a veto, not a weight.
 
 ### Factor normalisation
 
@@ -152,6 +172,22 @@ The exposed `FactorValue.Normalized` for a missing factor is the neutral
 Use `WithObjective` for a preset or `WithWeights` for custom weights.
 Custom weights are normalised to sum to one; negative values count as
 zero.
+
+### Worked example
+
+Three candidates, `balanced` weights, previous turn used model B.
+
+| Model | Quality | Cost | Latency | Load | Affinity | Additive A | Final score |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| A | 0.90 | 0.13 | 0.31 | 0.74 | 0.85 | 0.575 | **0.489** |
+| B | 0.82 | 0.40 | 0.50 | 0.00 | 1.00 | 0.533 | **0.533** |
+| C | 0.70 | 1.00 | 0.72 | 1.00 | 0.85 | 0.810 | **0.689** |
+
+Model C wins despite having the lowest quality prediction: it is the
+cheapest, fastest and least loaded, and under `balanced` weights those
+three together outweigh the quality gap. Model B is saturated (load 0)
+but its session affinity lifts it above A. The test suite reproduces
+every number in this table.
 
 ### Hard constraints
 
