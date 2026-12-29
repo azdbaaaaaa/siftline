@@ -10,6 +10,7 @@ const (
 	defaultAffinityPenalty    = 0.85
 	defaultQualityOnMissing   = 0.5
 	defaultLatencyK           = 2.0
+	defaultCostExponent       = 0.5
 	maxErrorRate              = 0.5
 	degradedLatencyMultiplier = 1.5
 	neutralNormalized         = 0.5
@@ -23,17 +24,23 @@ func estimateCost(model *Model, inputTokens, outputTokens int) float64 {
 	return float64(inputTokens)*in/1e6 + float64(outputTokens)*out/1e6
 }
 
-// normalizeCost maps cost onto [0, 1] with the cheapest non-zero candidate
-// scoring one and anything twice as expensive scoring one half. When every
-// candidate is free all of them score one.
-func normalizeCost(cost float64, minNonZero float64) float64 {
+// normalizeCost maps cost onto [0, 1] as (minNonZero / cost) ^ exponent.
+// The cheapest non-zero candidate scores one. With exponent 1 anything
+// twice as expensive scores one half; with exponent 0.5 it scores about
+// 0.71, which keeps a sixty-fold price spread from collapsing every
+// other candidate to near zero. When every candidate is free all of
+// them score one.
+func normalizeCost(cost float64, minNonZero float64, exponent float64) float64 {
 	if cost <= 0 {
 		return 1
 	}
 	if minNonZero <= 0 {
 		return 1
 	}
-	score := minNonZero / cost
+	if exponent <= 0 {
+		exponent = defaultCostExponent
+	}
+	score := math.Pow(minNonZero/cost, exponent)
 	if score > 1 {
 		return 1
 	}

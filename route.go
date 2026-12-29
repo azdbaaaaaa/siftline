@@ -383,7 +383,7 @@ func scoreCandidates(ctx context.Context, cfg Config, inputTokens int, req *Requ
 	result := make(map[string]scoredCandidate, len(eligible))
 	for i, m := range eligible {
 		s := states[i]
-		s.cost = normalizeCost(s.costRaw, costRef)
+		s.cost = normalizeCost(s.costRaw, costRef, cfg.CostExponent)
 		if s.latencyOK {
 			s.latency = normalizeLatency(s.latencyRaw, latRef, defaultLatencyK)
 		}

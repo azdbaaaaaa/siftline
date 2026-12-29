@@ -15,17 +15,30 @@ func TestNormalizeCost(t *testing.T) {
 	}{
 		{"free model", 0, 0.004, 1},
 		{"cheapest", 0.004, 0.004, 1},
-		{"double", 0.008, 0.004, 0.5},
+		{"double with exponent 1", 0.008, 0.004, 0.5},
 		{"all free", 0, 0, 1},
 		{"clamped above one", 0.001, 0.004, 1},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if got := normalizeCost(tc.cost, tc.minNonZero); math.Abs(got-tc.want) > 1e-9 {
-				t.Fatalf("normalizeCost(%v, %v) = %v, want %v", tc.cost, tc.minNonZero, got, tc.want)
+			if got := normalizeCost(tc.cost, tc.minNonZero, 1); math.Abs(got-tc.want) > 1e-9 {
+				t.Fatalf("normalizeCost(%v, %v, 1) = %v, want %v", tc.cost, tc.minNonZero, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestNormalizeCostDefaultExponent(t *testing.T) {
+	t.Parallel()
+	// With the default exponent 0.5 a sixty-fold price spread keeps the
+	// expensive model above 0.1 instead of collapsing it to 0.017.
+	if got := normalizeCost(0.0033, 0.00005, defaultCostExponent); got < 0.1 || got > 0.15 {
+		t.Fatalf("sixty-fold spread with exponent 0.5 = %v, want about 0.12", got)
+	}
+	// Exponent 0 falls back to the default rather than dividing by zero.
+	if got := normalizeCost(0.0033, 0.00005, 0); got < 0.1 || got > 0.15 {
+		t.Fatalf("zero exponent should use default, got %v", got)
 	}
 }
 

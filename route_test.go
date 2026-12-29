@@ -70,15 +70,15 @@ func TestRouteMatchesDesignExample(t *testing.T) {
 	if dec.Selected.Model.ID != "C" {
 		t.Fatalf("selected %s, want C", dec.Selected.Model.ID)
 	}
-	want := map[string]float64{"A": 0.489, "B": 0.533, "C": 0.689}
+	want := map[string]float64{"A": 0.528, "B": 0.579, "C": 0.688}
 	for _, c := range dec.Candidates {
 		if math.Abs(c.Score-want[c.Model.ID]) > 0.002 {
 			t.Errorf("%s score = %.4f, want %.3f", c.Model.ID, c.Score, want[c.Model.ID])
 		}
 	}
 	wantFactors := map[string][4]float64{
-		"A": {0.900, 0.133, 0.308, 0.738},
-		"B": {0.820, 0.400, 0.500, 0.000},
+		"A": {0.900, 0.365, 0.308, 0.738},
+		"B": {0.820, 0.632, 0.500, 0.000},
 		"C": {0.700, 1.000, 0.719, 1.000},
 	}
 	for _, c := range dec.Candidates {

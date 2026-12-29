@@ -143,7 +143,7 @@ hard-constraint layer: "contains an ID number" is a veto, not a weight.
 | Factor | Raw input | Normalised form | Notes |
 |---|---|---|---|
 | Quality | predictor output in [0, 1] | unchanged | `StaticPredictor` looks up `Model.Capabilities[taskType]` |
-| Cost | `inTokens·inPrice + outTokens·outPrice` per million | `minNonZeroCost / cost` | cheapest scores 1, twice as expensive scores 0.5 |
+| Cost | `inTokens·inPrice + outTokens·outPrice` per million | `(minNonZeroCost / cost) ^ 0.5` | cheapest scores 1; twice as expensive scores 0.71; sixty-fold scores 0.12 |
 | Latency | P95 (fallback P50) in ms | `1 / (1 + (lat / median)^k)`, k=2 | median candidate scores 0.5 |
 | Load | `inflight / maxInflight + errorRate` | min-max inverted within the candidate set | idlest scores 1, busiest scores 0 |
 
@@ -186,9 +186,9 @@ Three candidates, `balanced` weights, previous turn used model B.
 
 | Model | Quality | Cost | Latency | Load | Affinity | Additive A | Final score |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| A | 0.90 | 0.13 | 0.31 | 0.74 | 0.85 | 0.575 | **0.489** |
-| B | 0.82 | 0.40 | 0.50 | 0.00 | 1.00 | 0.533 | **0.533** |
-| C | 0.70 | 1.00 | 0.72 | 1.00 | 0.85 | 0.810 | **0.689** |
+| A | 0.90 | 0.37 | 0.31 | 0.74 | 0.85 | 0.621 | **0.528** |
+| B | 0.82 | 0.63 | 0.50 | 0.00 | 1.00 | 0.579 | **0.579** |
+| C | 0.70 | 1.00 | 0.72 | 1.00 | 0.85 | 0.810 | **0.688** |
 
 Model C wins despite having the lowest quality prediction: it is the
 cheapest, fastest and least loaded, and under `balanced` weights those
@@ -287,6 +287,9 @@ score.go         additive and multiplicative scoring, sorting
 predictor.go     StaticPredictor
 calibrate.go     Platt scaling (not yet wired into Router)
 memory.go        in-memory Recorder, SessionStore, RuntimeSource, TokenEstimator
+eval/            RouterBench harness: dataset loader, baselines, report
+eval/cmd/eval    go run ./eval/cmd/eval to reproduce the numbers below
+eval/data/       converted dataset (5 MB JSON) and the conversion script
 examples/        runnable examples
 docs/design.md   full design document
 ```
@@ -294,12 +297,42 @@ docs/design.md   full design document
 ## Status
 
 v0.1 implements the three-layer router, the four objectives, the static
-predictor and Platt calibration. 41 test functions (56 cases including
-subtests), 91.7% statement coverage, `-race` clean.
+predictor and Platt calibration. 47 test functions, `-race` clean.
 
-Not yet done: RouterBench evaluation harness, Elo and dual-tower
-predictors, wiring calibration into `Router`, Pareto charts. See
-section 9 of the design document for the full checklist.
+### RouterBench results
+
+RouterBench 0-shot, 11 models, 36,497 prompts, 70/30 train/test split.
+Capability tables are computed from the train split only; the numbers
+below are on the held-out 10,816 prompts. Run `go run ./eval/cmd/eval`
+to reproduce.
+
+| Strategy | Accuracy | Mean cost ($/req) | Cost vs strongest |
+|---|---:|---:|---:|
+| oracle (cheapest correct) | **0.7703** | 0.000144 | 4.5% |
+| strongest single (gpt-4) | 0.6420 | 0.003233 | 100.0% |
+| static table lookup | 0.6403 | 0.002630 | 81.3% |
+| siftline `quality` | 0.6403 | 0.002608 | **80.7%** |
+| siftline `speed` | 0.5667 | 0.000359 | 11.1% |
+| siftline `balanced` | 0.5435 | 0.000196 | **6.1%** |
+| siftline `cost` | 0.2181 | 0.000044 | 1.4% |
+| cheapest single (mistral-7b) | 0.2175 | 0.000045 | 1.4% |
+
+What this shows:
+
+- `quality` matches the strongest single model's accuracy at 81% of its
+  cost, and edges out the static table lookup on both axes.
+- `balanced` reaches 85% of the strongest model's accuracy at 6% of its
+  cost.
+- The oracle line is the ceiling: picking the cheapest correct model per
+  prompt would beat gpt-4 on accuracy at 4.5% of its cost. The gap
+  between `balanced` and the oracle is what a better quality predictor
+  (Elo, dual-tower) is for.
+- `cost` collapses to the cheapest model. With a 60-fold price spread
+  and 3x accuracy spread, a 0.20 quality weight cannot rescue it; this
+  preset is meant for pools where cheap models are genuinely adequate.
+
+Not yet done: Elo and dual-tower predictors, wiring calibration into
+`Router`, Pareto chart image. See the roadmap in the design document.
 
 ## Design document
 

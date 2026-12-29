@@ -272,6 +272,7 @@ type Config struct {
 	TokenEstimator       TokenEstimator
 	QualityOnMissing     float64
 	Weights              Weights
+	CostExponent         float64
 	extraConstraints     []Constraint
 }
 
