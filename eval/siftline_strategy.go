@@ -19,8 +19,15 @@ type SiftlineStrategy struct {
 }
 
 // NewSiftlineStrategy builds a router over the dataset's models with
-// the given objective.
+// the given objective and the static predictor.
 func NewSiftlineStrategy(d *Dataset, obj siftline.Objective) (*SiftlineStrategy, error) {
+	return NewSiftlineStrategyWithPredictor(d, obj, "static", siftline.NewStaticPredictor())
+}
+
+// NewSiftlineStrategyWithPredictor builds a router over the dataset's
+// models with an explicit predictor. The predictor name is used as the
+// strategy name so several predictors can be compared in one table.
+func NewSiftlineStrategyWithPredictor(d *Dataset, obj siftline.Objective, predictorName string, predictor siftline.QualityPredictor) (*SiftlineStrategy, error) {
 	pool := make([]*siftline.Model, len(d.Models))
 	for i, m := range d.Models {
 		caps := make(map[string]float64, len(d.CapabilitiesTrain[m]))
@@ -34,18 +41,53 @@ func NewSiftlineStrategy(d *Dataset, obj siftline.Objective) (*SiftlineStrategy,
 		}
 	}
 	r, err := siftline.New(
-		siftline.WithPredictor(siftline.NewStaticPredictor()),
+		siftline.WithPredictor(predictor),
 		siftline.WithObjective(obj),
 	)
 	if err != nil {
 		return nil, err
 	}
+	name := "siftline_" + predictorName + "_" + string(obj)
 	return &SiftlineStrategy{
-		name:   "siftline_" + string(obj),
+		name:   name,
 		d:      d,
 		router: r,
 		pool:   pool,
 	}, nil
+}
+
+// BattlesFromDataset derives pairwise battles from the train split: on
+// each training sample, every model that answered correctly beats every
+// model that did not. Task type is the sample's eval name.
+func BattlesFromDataset(d *Dataset) []siftline.Battle {
+	var battles []siftline.Battle
+	for _, i := range d.TrainIndices() {
+		task := d.EvalNames[i]
+		var correct, wrong []string
+		for _, m := range d.Models {
+			if d.Correct[m][i] == 1 {
+				correct = append(correct, m)
+			} else {
+				wrong = append(wrong, m)
+			}
+		}
+		for _, w := range correct {
+			for _, l := range wrong {
+				battles = append(battles, siftline.Battle{TaskType: task, Winner: w, Loser: l})
+			}
+		}
+	}
+	return battles
+}
+
+// NewEloStrategy builds the similarity-weighted Elo predictor over the
+// train split. The dataset carries no prompt embeddings, so every
+// battle of a task gets the same weight and the Elo rating is per task;
+// CapabilitiesTrain anchors the relative rating to observed accuracy.
+func NewEloStrategy(d *Dataset, obj siftline.Objective) (*SiftlineStrategy, error) {
+	elo := siftline.NewEloPredictor(BattlesFromDataset(d))
+	elo.Anchor = d.CapabilitiesTrain
+	return NewSiftlineStrategyWithPredictor(d, obj, "elo", elo)
 }
 
 // Name implements Strategy.
@@ -92,6 +134,15 @@ func RunAll(d *Dataset) []Result {
 		siftline.ObjectiveQuality, siftline.ObjectiveBalanced, siftline.ObjectiveCost, siftline.ObjectiveSpeed,
 	} {
 		s, err := NewSiftlineStrategy(d, obj)
+		if err != nil {
+			continue
+		}
+		results = append(results, Evaluate(d, s))
+	}
+	for _, obj := range []siftline.Objective{
+		siftline.ObjectiveQuality, siftline.ObjectiveBalanced, siftline.ObjectiveCost,
+	} {
+		s, err := NewEloStrategy(d, obj)
 		if err != nil {
 			continue
 		}

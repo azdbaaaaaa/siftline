@@ -252,12 +252,24 @@ type QualityPredictor interface {
 | Predictor | Needs | Behaviour |
 |---|---|---|
 | `StaticPredictor` | `Model.Capabilities` keyed by task type | Looks up the task's score. With an `Embedder` and `History`, blends in the observed quality of similar past requests: `α·table + (1−α)·history`, where `α = max(0.3, 1 − n/500)` and `n` is the model's total history count |
+| `EloPredictor` | `[]Battle` pairwise outcomes, an `Anchor` table (same shape as `Capabilities`), optionally an `Embedder` | Fits a Bradley-Terry rating per task on the battles that resemble the request (similarity is the sample weight), then places it on an absolute scale: `Anchor[m][task] + 0.25·(R_local − R_global)`. Without an `Embedder` it is exactly the anchor table, so it never does worse than `StaticPredictor` |
 
 A predictor error does not fail the request: every candidate falls back
 to `QualityOnMissing` with `Source = fallback`.
 
-Elo-based and dual-tower predictors are planned; see the design
-document.
+Battles come from recorded outcomes. Pass the request to `RecordWith`
+if you want to derive battles later; `Record` never retains it:
+
+```go
+rec.RecordWith(ctx, dec, outcome, req) // or rec.Record(ctx, dec, outcome)
+battles := router.BattlesFromRecords(rec.Snapshot(), 0.1)
+elo := router.NewEloPredictor(battles)
+elo.Anchor = map[string]map[string]float64{ /* model → task → accuracy */ }
+elo.Embedder = myEmbedder
+r, _ := router.New(router.WithPredictor(elo))
+```
+
+A dual-tower predictor is planned; see the design document.
 
 ## Recording outcomes
 
@@ -274,7 +286,9 @@ rec.Record(ctx, dec, &router.Outcome{
 ```
 
 `MemoryRecorder` keeps the last N records in process and returns them in
-insertion order. Implement `Recorder` to persist elsewhere.
+insertion order. `Record` does not retain the request; `RecordWith`
+stores a copy so `BattlesFromRecords` can recover the task type and
+text. Implement `Recorder` to persist elsewhere.
 
 ## Project layout
 
@@ -285,6 +299,7 @@ constraint.go    built-in hard constraints
 normalize.go     cost, latency, load and weight normalisation
 score.go         additive and multiplicative scoring, sorting
 predictor.go     StaticPredictor
+elo.go           EloPredictor: Bradley-Terry fit on similarity-weighted battles
 calibrate.go     Platt scaling (not yet wired into Router)
 memory.go        in-memory Recorder, SessionStore, RuntimeSource, TokenEstimator
 eval/            RouterBench harness: dataset loader, baselines, report
@@ -296,8 +311,9 @@ docs/design.md   full design document
 
 ## Status
 
-v0.1 implements the three-layer router, the four objectives, the static
-predictor and Platt calibration. 47 test functions, `-race` clean.
+v0.3 implements the three-layer router, the four objectives, the static
+and Elo quality predictors and Platt calibration. 70 test functions,
+`-race` clean.
 
 ### RouterBench results
 
@@ -311,10 +327,13 @@ to reproduce.
 | oracle (cheapest correct) | **0.7703** | 0.000144 | 4.5% |
 | strongest single (gpt-4) | 0.6420 | 0.003233 | 100.0% |
 | static table lookup | 0.6403 | 0.002630 | 81.3% |
-| siftline `quality` | 0.6403 | 0.002608 | **80.7%** |
-| siftline `speed` | 0.5667 | 0.000359 | 11.1% |
-| siftline `balanced` | 0.5435 | 0.000196 | **6.1%** |
-| siftline `cost` | 0.2181 | 0.000044 | 1.4% |
+| siftline `quality` / static | 0.6403 | 0.002608 | **80.7%** |
+| siftline `quality` / elo | 0.6403 | 0.002608 | **80.7%** |
+| siftline `speed` / static | 0.5667 | 0.000359 | 11.1% |
+| siftline `balanced` / static | 0.5435 | 0.000196 | **6.1%** |
+| siftline `balanced` / elo | 0.5435 | 0.000196 | **6.1%** |
+| siftline `cost` / static | 0.2181 | 0.000044 | 1.4% |
+| siftline `cost` / elo | 0.2181 | 0.000044 | 1.4% |
 | cheapest single (mistral-7b) | 0.2175 | 0.000045 | 1.4% |
 
 What this shows:
@@ -331,8 +350,15 @@ What this shows:
   and 3x accuracy spread, a 0.20 quality weight cannot rescue it; this
   preset is meant for pools where cheap models are genuinely adequate.
 
-Not yet done: Elo and dual-tower predictors, wiring calibration into
-`Router`, Pareto chart image. See the roadmap in the design document.
+The Elo rows equal the static rows on this dataset by design: the
+RouterBench conversion carries task names but no prompt embeddings, so
+every battle in a task has the same weight and the request-specific
+rating collapses to the global one. Elo's gain comes from
+request-level similarity and needs embedded history to show; see the
+design document for the anchoring argument.
+
+Not yet done: dual-tower predictor, wiring calibration into `Router`,
+Pareto chart image. See the roadmap in the design document.
 
 ## Design document
 

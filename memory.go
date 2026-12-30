@@ -1,7 +1,10 @@
 package siftline
 
 import (
+	"bytes"
 	"context"
+	"maps"
+	"slices"
 	"sync"
 )
 
@@ -13,10 +16,13 @@ type MemoryRecorder struct {
 	next     int
 }
 
-// Record is one decision together with its outcome.
+// Record is one decision together with its outcome. Request is the
+// routed request, kept only when the caller passes it to RecordWith;
+// it is what lets BattlesFromRecords recover the task type and text.
 type Record struct {
 	Decision *Decision
 	Outcome  *Outcome
+	Request  *Request
 }
 
 // NewMemoryRecorder builds a recorder holding up to capacity records.
@@ -27,11 +33,22 @@ func NewMemoryRecorder(capacity int) *MemoryRecorder {
 	return &MemoryRecorder{capacity: capacity}
 }
 
-// Record implements Recorder.
-func (r *MemoryRecorder) Record(_ context.Context, d *Decision, o *Outcome) error {
+// Record implements Recorder. The request is not retained.
+func (r *MemoryRecorder) Record(ctx context.Context, d *Decision, o *Outcome) error {
+	return r.RecordWith(ctx, d, o, nil)
+}
+
+// RecordWith stores a decision, its outcome and the request that was
+// routed. Callers that want to derive battles later pass the request
+// here; the request is deep-copied so later mutation by the caller
+// does not change the record.
+func (r *MemoryRecorder) RecordWith(_ context.Context, d *Decision, o *Outcome, req *Request) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	rec := Record{Decision: d, Outcome: o}
+	if req != nil {
+		rec.Request = cloneRequest(req)
+	}
 	if len(r.records) < r.capacity {
 		r.records = append(r.records, rec)
 		return nil
@@ -114,4 +131,17 @@ func (e RuneTokenEstimator) Estimate(req *Request) (int, error) {
 		count += len([]rune(m.Content))
 	}
 	return int(float64(count) / div), nil
+}
+
+// cloneRequest copies req including its slices and map so the copy
+// shares nothing with the original.
+func cloneRequest(req *Request) *Request {
+	cp := *req
+	cp.Messages = slices.Clone(req.Messages)
+	cp.Tools = slices.Clone(req.Tools)
+	for i := range cp.Tools {
+		cp.Tools[i].Parameters = bytes.Clone(cp.Tools[i].Parameters)
+	}
+	cp.Metadata = maps.Clone(req.Metadata)
+	return &cp
 }

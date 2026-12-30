@@ -536,26 +536,42 @@ q̂(m | req) = α · base(m) + (1 - α) · Σ_i sim(req, x_i) · s_i(m) / Σ_i s
 
 ### 5.2 阶段二：相似度加权 Elo
 
-积累了几百条成对偏好数据后（“对请求 x，模型 A 的回答比 B 好”），切换到相似度加权 Elo。
+积累了几百条成对偏好数据后（"对请求 x，模型 A 的回答比 B 好"），切换到相似度加权 Elo。
 
-**训练**：对每条偏好记录 (x, winner, loser)，用 Bradley-Terry 模型通过逻辑回归拟合全局 Elo 分：
+**训练数据**：`Battle{Text, Vector, TaskType, Winner, Loser}`。`BattlesFromRecords` 从 `MemoryRecorder` 的记录中推导：同一 `RequestID` 下，同一模型的多条记录（重试）只取最好的一条；一个模型 `Success=true`、另一个 `Success=false` 构成一条胜负；两者成功标志相同时，`ActualQuality` 差距 ≥ `minGap` 也构成一条胜负。记录需要携带请求才能得到任务类型和文本，这由 `MemoryRecorder.RecordWith` 显式完成，`Record` 不保留请求，避免请求全文随决策记录被持久化。
 
-```
-P(A 胜 B | x) = 1 / (1 + 10^((R_B - R_A) / 400))
-```
+`BattlesFromRecords` 只填 `Text` 不填 `Vector`；`EloPredictor` 在第一次 `Predict` 时用 `Embedder` 为所有有文本的 Battle 补齐向量，之后缓存。
 
-**预测**：
+**拟合**：对每条胜负 (winner, loser, weight)，用 Bradley-Terry 模型做加权逻辑回归，得到每个模型的 rating（logit 尺度，均值固定为 0）：
 
 ```
-R_m(req) = BradleyTerryFit(battles, weights_i = sim(req, x_i))
-q̂(m | req) = σ(R_m(req) / 400)
+maximize  Σ_i weight_i · log σ(R_winner_i − R_loser_i)  −  λ · Σ_m R_m²
 ```
 
-即对当前请求，用它与每条历史请求的相似度作为样本权重，重新做一次加权 Bradley-Terry 拟合，得到请求相关的 Elo 分，再用 sigmoid 映射到 [0, 1]。相似度为 0 或负的记录不参与拟合；参与拟合的记录少于 10 条时退回阶段一。
+梯度上升求解，L2 正则保证胜负图不连通时 rating 仍然有限。
 
-这样做与 RouteLLM `sw_ranking` 的做法一致：相似度是拟合的样本权重，不是对全局 Elo 分做加权平均。若对所有历史请求拟合开销过大，可以按任务类型分桶，只对同桶内的记录做加权拟合。
+**预测**：对当前请求 req，先算它和每条历史请求的 cosine 相似度作为**样本权重**，然后重新做一次加权拟合，得到请求相关的 rating `R_m(req)`。
+
+**锚定**：rating 是相对量，只有差值有意义，不能直接当概率用。`EloPredictor.Anchor`（形状同 `Model.Capabilities`，键为模型 ID 和任务类型）提供每个模型在每个任务上的观测准确率，最终的 quality 是：
+
+```
+q̂(m | req) = Anchor[m][task] + Gain · (R_m(req) − R_m^global)
+```
+
+`Gain` 默认 0.25，与 sigmoid 在 0 处的斜率一致。这样设计的两个性质：
+
+- 没有请求向量时 `R_m(req) = R_m^global`，`q̂ = Anchor[m][task]`，Elo **严格退化为静态能力表**，不会比阶段一更差。
+- 有请求向量时，和当前题相似的历史胜负会把 rating 拉离全局值，产生比"每任务一个数"更细的排序。
+
+`Anchor` 非空但缺少某个模型或某个任务时，回退顺序与 `StaticPredictor` 的能力表一致：先取该模型其他任务锚点的均值，再退回 0.5。只有 `Anchor` 整体为空时才退回 `σ(R_m)`，这时可以排序但绝对值集中在 0.5 附近，只适合比较相对强弱。
+
+相似度为 0 或负的记录不参与拟合；参与拟合的记录少于 `MinBattles`（默认 10）时退回全局拟合。
+
+这样做与 RouteLLM `sw_ranking` 的做法一致：相似度是拟合的样本权重，不是对全局 Elo 分做加权平均。若对所有历史请求拟合开销过大，可以按任务类型分桶，只对同桶内的记录做加权拟合；`EloPredictor` 已经按 `TaskType` 分桶。
 
 **参考**：RouteLLM 的 `sw_ranking` 路由器。区别在于 RouteLLM 只在两个模型间做选择，本仓库对每个候选独立计算。
+
+v0.3 实现状态：`EloPredictor`、`Battle`、`BattlesFromRecords` 已实现并有测试。RouterBench 评测不含题目 embedding，Elo 在该评测上与静态表结果完全一致（见 7.5 节）；有 embedding 时的收益需要在真实部署数据上验证。
 
 ### 5.3 阶段三：双塔模型
 
@@ -663,10 +679,13 @@ v0.1 实现状态：`Calibration` 类型和 `FitCalibration` 已实现并有测�
 | Oracle（每题选最便宜的正确模型） | **0.7703** | 0.000144 | 4.5% |
 | 最强单模型（gpt-4-1106-preview） | 0.6420 | 0.003233 | 100.0% |
 | 静态质量表基线 | 0.6403 | 0.002630 | 81.3% |
-| siftline `quality` | 0.6403 | 0.002608 | **80.7%** |
-| siftline `speed` | 0.5667 | 0.000359 | 11.1% |
-| siftline `balanced` | 0.5435 | 0.000196 | **6.1%** |
-| siftline `cost` | 0.2181 | 0.000044 | 1.4% |
+| siftline `quality` / static | 0.6403 | 0.002608 | **80.7%** |
+| siftline `quality` / elo | 0.6403 | 0.002608 | **80.7%** |
+| siftline `speed` / static | 0.5667 | 0.000359 | 11.1% |
+| siftline `balanced` / static | 0.5435 | 0.000196 | **6.1%** |
+| siftline `balanced` / elo | 0.5435 | 0.000196 | **6.1%** |
+| siftline `cost` / static | 0.2181 | 0.000044 | 1.4% |
+| siftline `cost` / elo | 0.2181 | 0.000044 | 1.4% |
 | 最便宜单模型（mistral-7b-chat） | 0.2175 | 0.000045 | 1.4% |
 
 读数：
@@ -674,6 +693,7 @@ v0.1 实现状态：`Calibration` 类型和 `FitCalibration` 已实现并有测�
 - `quality` 与最强单模型准确率持平，成本降到 81%，并在两个维度上都略优于静态表基线。
 - `balanced` 用 6% 的成本拿到最强单模型 85% 的准确率。
 - Oracle 是天花板：如果预测器能准确判断每道题哪个模型能答对，可以用 4.5% 的成本超过 GPT-4。`balanced` 与 Oracle 之间的差距就是 Elo 和双塔预测器要争取的空间。
+- Elo 预测器在这组评测里和静态表**完全一致**。RouterBench 的转换数据只有任务名，没有题目 embedding，同一任务内所有历史胜负的权重相同，请求相关 rating 等于全局 rating，Elo 按设计退化为锚点（即静态表）。这说明退回逻辑正确，但不说明 Elo 没有价值：它的收益来自请求级的相似度，需要带 embedding 的数据才能体现。
 - `cost` 退化为全选最便宜模型。在这个价格相差 60 倍、准确率相差 3 倍的池子里，0.20 的质量权重无法抵消成本差距。这个预设适用于便宜模型确实够用的场景，不适用于 RouterBench 这种难度跨度大的评测。
 - 评测中没有运行时数据，延迟和负载因子自动退出，得分只由质量和成本决定。`speed` 预设的 0.55 延迟权重被重新分配给质量和成本，行为介于 `balanced` 和 `quality` 之间。
 
@@ -838,10 +858,10 @@ vLLM `multi_factor` 也是这样处理的：它的配置里有 `KVPressure`、`H
 
 | 任务 | 触发条件 | 做法 | 接口变化 |
 | --- | --- | --- | --- |
-| Elo 预测器 | 有几百条成对偏好数据 | 用相似度作样本权重做 Bradley-Terry 拟合，见 5.2 节 | 新增 `EloPredictor`，实现 `QualityPredictor` |
+| Elo 预测器 | ✅ 已实现 | 用相似度作样本权重做 Bradley-Terry 拟合，以能力表为锚，见 5.2 节 | `EloPredictor`，实现 `QualityPredictor`；无 embedding 时等于静态表 |
 | 双塔预测器 | 有上千条记录 | Python 训练脚本导出 JSON 权重，Go 侧推理，见 5.3 节 | 新增 `DualTowerPredictor`，实现 `QualityPredictor` |
 | 预测器集成 | 两个以上预测器可用 | 按各自在验证集上的准确率加权 | 新增 `EnsemblePredictor`，实现 `QualityPredictor` |
-| 在 RouterBench 上对比三个预测器 | 三个预测器都有实现 | 同一张表加三行 | 无 |
+| 在 RouterBench 上对比三个预测器 | 部分完成 | static 与 elo 已在同一张表；RouterBench 无 embedding，elo 与 static 持平。需要在带 embedding 的数据上重新对比 | 无 |
 
 三个预测器共用 `QualityPredictor` 接口，外层评分公式不变。用户换预测器只改一个 Option。
 

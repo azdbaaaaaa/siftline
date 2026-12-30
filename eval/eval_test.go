@@ -99,3 +99,42 @@ func TestSiftlineQualityMatchesStrongestOnClearTasks(t *testing.T) {
 		t.Fatalf("quality objective should pick good on math, got %d", got)
 	}
 }
+
+func TestBattlesFromDatasetPairsCorrectWithWrong(t *testing.T) {
+	t.Parallel()
+	d := synthetic()
+	d.Train = []int{1, 1, 1, 1}
+	// Sample 0 (math): cheap wrong, good correct -> good beats cheap.
+	// Sample 2 (chat): both correct -> no battle.
+	battles := BattlesFromDataset(d)
+	if len(battles) != 2 {
+		t.Fatalf("want 2 battles (samples 0 and 1), got %d", len(battles))
+	}
+	for _, b := range battles {
+		if b.TaskType != "math" || b.Winner != "good" || b.Loser != "cheap" {
+			t.Fatalf("unexpected battle %+v", b)
+		}
+	}
+}
+
+func TestEloStrategyMatchesStaticWithoutEmbeddings(t *testing.T) {
+	t.Parallel()
+	d := synthetic()
+	d.Train = []int{1, 1, 1, 1}
+	static, err := NewSiftlineStrategy(d, "quality")
+	if err != nil {
+		t.Fatal(err)
+	}
+	elo, err := NewEloStrategy(d, "quality")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range d.EvalNames {
+		if a, b := static.Select(i), elo.Select(i); a != b {
+			t.Fatalf("sample %d: static=%d elo=%d", i, a, b)
+		}
+	}
+	if got := elo.Name(); got != "siftline_elo_quality" {
+		t.Fatalf("name = %s", got)
+	}
+}
