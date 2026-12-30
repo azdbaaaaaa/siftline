@@ -1,6 +1,19 @@
 # Siftline：开源云端 LLM 智能路由算法设计
 
-日期：2026-12-29
+日期：2026-12-30（最近更新）
+
+> **维护约定**：本文档是 Siftline 唯一的完整设计方案。任何改变算法行为、接口、评测结果或路线图的代码改动，必须在同一次提交中更新本文档的对应章节，不允许"代码先改、文档后补"。README 只做导读和快速上手，算法细节一律以本文档为准；两者冲突时以本文档为准并修正 README。
+>
+> | 改动类型 | 必须同步的章节 |
+> | --- | --- |
+> | 评分公式、归一化、权重预设 | 4 章、4.5 节示例、对应单元测试 |
+> | 新增或修改预测器 | 5 章、9 章实施顺序、13 章路线图 |
+> | `Config`、`Option`、导出结构体 | 2 章、8.1 节兼容性 |
+> | 评测数据、基线、结果 | 7 章、README 的结果表 |
+> | 方向性决策（做 / 不做 / 换路线） | 14 章决策记录 |
+> | 任务完成、优先级调整、版本号变化 | 9 章实施顺序、13 章路线图、README 的"What comes next" |
+>
+> 第 13 章路线图和第 14 章决策记录是"活"的：任务完成即更新状态，判断改变即追加记录，不删旧记录。
 
 命名：sift（筛、逐项细查）+ line（链路、排序）。对应算法的两层结构：L1 硬约束先做“筛”，一票否决，不产生分数；L2 四因子加权做“评”，输出可解释的候选排序。sift 在英文中兼有“细查证据”的含义，与算法强调的可解释、可审计、可回放一致。中文可称“筛线”。
 
@@ -366,7 +379,19 @@ type Recorder interface {
 }
 ```
 
-`Recorder` 的默认实现是进程内环形缓冲，供校准器读取。生产环境可以换成写 PostgreSQL 或 Kafka 的实现。回写的数据包含当时的 `FactorScores`，这是校准和重训的唯一数据来源。
+`Recorder` 的默认实现 `MemoryRecorder` 是进程内环形缓冲。它额外提供 `RecordWith`，和 `Record` 的区别只在是否保留请求：
+
+```go
+type Record struct {
+	Decision *Decision
+	Outcome  *Outcome
+	Request  *Request   // 仅 RecordWith 填充，深拷贝
+}
+
+func (r *MemoryRecorder) RecordWith(ctx context.Context, d *Decision, o *Outcome, req *Request) error
+```
+
+`Record` 不保留请求，所以请求内容不会随决策记录被持久化，这是默认行为。需要从记录推导成对胜负（5.2 节的 `BattlesFromRecords`）或重训预测器时，调用方显式用 `RecordWith` 传入请求，记录保存的是深拷贝，调用方之后修改请求不影响记录。生产环境可以换成写 PostgreSQL 的实现（13.1 节第 3 项），实现 `Recorder` 接口时同样应当把"是否保留请求"做成显式选择。回写的数据包含当时的 `FactorScores`，其中 `Factors["quality"].Raw` 是预测器的原始输出，与 `Outcome.ActualQuality` 配对后是校准和重训的数据来源。
 
 ### 3.4 兜底行为
 
@@ -571,7 +596,7 @@ q̂(m | req) = Anchor[m][task] + Gain · (R_m(req) − R_m^global)
 
 **参考**：RouteLLM 的 `sw_ranking` 路由器。区别在于 RouteLLM 只在两个模型间做选择，本仓库对每个候选独立计算。
 
-v0.3 实现状态：`EloPredictor`、`Battle`、`BattlesFromRecords` 已实现并有测试。RouterBench 评测不含题目 embedding，Elo 在该评测上与静态表结果完全一致（见 7.5 节）；有 embedding 时的收益需要在真实部署数据上验证。
+实现状态（v0.3）：`EloPredictor`、`Battle`、`BattlesFromRecords` 已实现并有测试。RouterBench 评测不含题目 embedding，Elo 在该评测上与静态表结果完全一致（见 7.5 节）；有 embedding 时的收益需要在真实部署数据上验证。
 
 ### 5.3 阶段三：双塔模型
 
@@ -597,7 +622,7 @@ q̂_cal = 1 / (1 + exp(-(a · q̂ + b)))     （Platt scaling）
 
 数据不足 100 条时跳过校准，直接使用原始 `q̂`。
 
-v0.1 实现状态：`Calibration` 类型和 `FitCalibration` 已实现并有测试，但 `Router` 尚未接入校准步骤，`Config` 没有 `Calibration` 字段。接入前预测器输出直接进入评分。
+实现状态（v0.3）：`Calibration` 类型和 `FitCalibration` 已实现并有 Brier score 测试，但 `Router` 尚未接入校准步骤，`Config` 没有 `Calibration` 字段。接入前预测器输出直接进入评分。接入方案见 13.1 节第 1 项。
 
 ## 6. 部署位置与隐私分级
 
@@ -645,8 +670,10 @@ v0.1 实现状态：`Calibration` 类型和 `FitCalibration` 已实现并有测�
 | --- | --- |
 | 最强单模型 | 模型池中基准分最高的模型，全部请求都发给它 |
 | 最便宜单模型 | 全部请求发给价格最低的模型 |
-| 随机 | 均匀随机选候选 |
 | 静态质量表 | vLLM `multi_factor` 的简化版：质量分按任务类型查表，不随请求变化 |
+| Oracle | 每题选最便宜的正确模型。读取标签，不可部署，只用作上界 |
+
+随机基线未实现：在这个池子里它等于按均匀概率混合各单模型，结果可由单模型行推出，信息量低。
 
 ### 7.3 指标
 
@@ -670,7 +697,7 @@ v0.1 实现状态：`Calibration` 类型和 `FitCalibration` 已实现并有测�
 
 评测脚本放在 `eval/` 目录，用 Go 写，运行 `go run ./eval/cmd/eval`。数据集是 RouterBench 0-shot 的 36,497 条样本 × 11 个模型，转换为 `eval/data/routerbench_0shot.json`（5 MB，已入库）；转换脚本 `eval/data/convert.py` 可复现。训练集和测试集按样本 ID 哈希 70/30 划分，能力表只从训练集统计。
 
-### 7.5 评测结果（2026-12-29）
+### 7.5 评测结果（2026-12-30）
 
 测试集 10,816 条样本。成本单位为美元/请求。
 
@@ -703,36 +730,35 @@ v0.1 实现状态：`Calibration` 类型和 `FitCalibration` 已实现并有测�
 
 ```
 siftline/
-├── go.mod
+├── go.mod                   # 零第三方依赖
 ├── LICENSE                  # Apache-2.0
-├── README.md
-├── router.go                # Router 接口、Config、Option
-├── route.go                 # Route() 主流程：L1 → L2 → L3
-├── constraint.go            # 内置硬约束
-├── score.go                 # A(m)、G(m)、权重预设
-├── normalize.go             # 4.3 节的归一化函数
-├── predictor.go             # QualityPredictor 接口
-├── predictor/
-│   ├── static.go            # 阶段一
-│   ├── elo.go               # 阶段二
-│   └── dual_tower.go        # 阶段三，加载导出权重
-├── calibrate.go             # Platt scaling
-├── runtime.go               # RuntimeSource、RuntimeSnapshot
-├── session.go               # SessionStore
-├── record.go                # Recorder、Outcome
-├── tokenize.go              # TokenEstimator
-├── doc.go
+├── README.md                # 导读与快速上手；细节以本文档为准
+├── doc.go                   # 包级说明
+├── router.go                # Router 接口、Request、Model、Decision、Trace、各接口类型
+├── route.go                 # New()、Option、Route() 主流程 L1 → L2 → L3、评分编排
+├── constraint.go            # 内置硬约束（modality、context、tools、privacy、availability）
+├── score.go                 # A(m)、G(m)、排序
+├── normalize.go             # 4.3 节的归一化函数与权重预设
+├── predictor.go             # StaticPredictor（5.1 节）
+├── elo.go                   # Battle、BattlesFromRecords、EloPredictor（5.2 节）
+├── calibrate.go             # Calibration、FitCalibration（5.4 节，尚未接入 Router）
+├── memory.go                # MemoryRecorder、Record、RecordWith、MemorySessionStore、StaticRuntime、RuneTokenEstimator
+├── *_test.go                # 单元测试，与被测文件同包
 ├── eval/
-│   ├── main.go              # 7.4 节的评测流程
-│   ├── dataset_routerbench.go
-│   ├── dataset_llmrouterbench.go
-│   └── report.go            # 对比表和 Pareto 图
-├── training/                # Python，只用于阶段三
-│   ├── train_dual_tower.py
-│   └── export_weights.py
-└── _examples/
+│   ├── dataset.go           # RouterBench 转换数据的加载与 train/test 划分
+│   ├── baseline.go          # Strategy 接口、Evaluate、最强/最便宜单模型、静态表、Oracle
+│   ├── siftline_strategy.go # 把 Router 适配为 Strategy；BattlesFromDataset、NewEloStrategy
+│   ├── report.go            # Markdown 对比表与选择分布表
+│   ├── eval_test.go
+│   ├── cmd/eval/main.go     # go run ./eval/cmd/eval，7.4 节的评测入口
+│   └── data/
+│       ├── convert.py       # 从 RouterBench pkl 生成下面的 JSON
+│       └── routerbench_0shot.json   # 已入库的评测数据（5 MB）；pkl 不入库
+└── examples/
     └── gateway/main.go      # 在 OpenAI 兼容网关中接入的最小示例
 ```
+
+尚未创建、路线图中提到的目录：`training/`（Python 训练脚本，13.2 节双塔预测器的前置）、`postgres/`（持久化 `Recorder`，13.1 节第 3 项）。
 
 依赖：只使用标准库。embedding 计算通过 `Embedder` 接口由调用方注入，仓库本身不绑定任何 embedding 服务。`Embedder`、`TokenEstimator`、`SessionStore` 等接口定义见 2.1 节。
 
@@ -747,18 +773,19 @@ siftline/
 
 ## 9. 实施顺序
 
-| 步骤 | 内容 | 验收 |
-| --- | --- | --- |
-| 1 | 接口定义、`Config`、`Option`、内置约束 | ✅ 单元测试覆盖每条约束的通过和不通过 |
-| 2 | 归一化函数和评分公式 | ✅ 单元测试覆盖 4.5 节的示例，结果一致 |
-| 3 | 静态能力表预测器 | ✅ 预测器已实现；RouterBench 评测已接入，结果见 7.5 |
-| 4 | 相似度加权 Elo 预测器 | 未开始 |
-| 5 | 校准层 | ✅ `Calibration` 和 `FitCalibration` 已实现并有 Brier score 测试；未接入 `Router` |
-| 6 | 双塔预测器和训练脚本 | 质量指标高于 Elo 预测器 |
-| 7 | 隐私分级约束和出口网络状态 | ✅ `PrivacyLevel ≥ 1` 时只返回域内模型；`NetworkDegraded` 时公有云模型延迟分下降 |
-| 8 | README、示例、评测报告 | ✅ README 含评测结果表；Pareto 图待补 |
+| 步骤 | 内容 | 状态 | 验收 |
+| --- | --- | --- | --- |
+| 1 | 接口定义、`Config`、`Option`、内置约束 | ✅ | 单元测试覆盖每条约束的通过和不通过 |
+| 2 | 归一化函数和评分公式 | ✅ | 单元测试覆盖 4.5 节的示例，结果一致 |
+| 3 | 静态能力表预测器 | ✅ | RouterBench 评测已接入，结果见 7.5 |
+| 4 | 相似度加权 Elo 预测器 | ✅ 代码完成；收益待验证 | 无 embedding 时与静态表逐样本一致（有测试）；有 embedding 时的收益在 13.1 节第 2 项验证 |
+| 5 | 校准层 | 部分完成 | `Calibration` 和 `FitCalibration` 已实现；接入 `Router` 是 13.1 节第 1 项 |
+| 6 | 持久化 `Recorder` | 未开始 | 真实部署的 (请求, 决策, 结果) 能落库，是预测器训练数据的来源；见 13.1 节第 3 项 |
+| 7 | 隐私分级约束和出口网络状态 | ✅ | `PrivacyLevel ≥ 1` 时只返回域内模型；`NetworkDegraded` 时公有云模型延迟分下降 |
+| 8 | README、示例、评测报告 | 部分完成 | README 含评测结果表；Pareto 图待补 |
+| 9 | 双塔预测器和训练脚本 | 未开始，有前置条件 | 前置条件是步骤 6 提供带 embedding 的真实数据；在 RouterBench 上无法验证（见 14 章决策 3） |
 
-步骤 1、2、3、5（部分）、7、8 已完成。开源发布前的剩余工作是步骤 5 的校准接入和步骤 8 的 Pareto 图。
+步骤 1、2、3、4、7 已完成，5、8 部分完成。当前优先级由 13.1 节决定。
 
 ## 10. 风险与未决问题
 
@@ -827,45 +854,46 @@ vLLM `multi_factor` 也是这样处理的：它的配置里有 `KVPressure`、`H
 
 ### 12.5 演进路径
 
-| 版本 | 因子数 | 变化 |
+| 阶段 | 因子数 | 变化 |
 | --- | --- | --- |
-| v0.1 | 4 加性 + 1 乘性 | 质量、成本、延迟、负载 + 会话亲和 |
-| v0.2 | 4 加性 + 2 乘性 | 缓存命中率提升为乘性因子。触发条件：12.3 节评估通过，且 `Recorder` 数据显示缓存命中率与 `g_affinity` 的相关系数低于 0.5 |
-| v0.3 | 按需 | 多区域部署时增加区域亲和乘性因子 |
+| 当前 | 4 加性 + 1 乘性 | 质量、成本、延迟、负载 + 会话亲和 |
+| 触发后 | 4 加性 + 2 乘性 | 缓存命中率提升为乘性因子。触发条件：12.3 节评估通过，且 `Recorder` 数据显示缓存命中率与 `g_affinity` 的相关系数低于 0.5 |
+| 按需 | 按需 | 多区域部署时增加区域亲和乘性因子 |
+
+版本号以 13 章路线图为准，本节只描述因子随触发条件的演进，不绑定版本号。
 
 每次增加因子都按 12.3 节的标准评估，并更新 7.3 节的评测结果。
 
 ## 13. 路线图
 
-按依赖关系排列，每一阶段以上一阶段的产出为输入。
+按依赖关系排列，每一阶段以上一阶段的产出为输入。优先级的依据见 14 章决策记录。
 
-### 13.1 近期：让算法可信（v0.2）
+### 13.1 近期：让算法在真实数据上可信（v0.3）
 
-目标：用公开数据证明路由比任何单模型更划算，并把评测变成可复现的命令。
+目标：补齐让预测器收益可验证、让真实数据能沉淀的两块基础设施。Elo 预测器在 RouterBench 上与静态表持平（见 7.5 节），原因是数据集没有题目 embedding；在补上带 embedding 的评测之前，不再投入新的预测器算法。
 
-| 任务 | 状态 | 说明 |
-| --- | --- | --- |
-| 接入 RouterBench | ✅ | `eval/` 包，`go run ./eval/cmd/eval` 一条命令跑完 |
-| 四个基线 | ✅ | 最强单模型、最便宜单模型、静态质量表、Oracle |
-| 四个 Objective 的对比表 | ✅ | 见 7.5 节 |
-| 成本归一化校准 | ✅ | 评测发现线性比值在 60 倍价差下失效，改为带指数的比值 |
-| Pareto 曲线图 | 待做 | 把 7.5 节的表画成图，放进 README |
-| 校准层接入 Router | 待做 | 加 `WithCalibration` Option，用 Recorder 数据拟合后生效 |
+| 序号 | 任务 | 触发条件 | 做法 | 验收标准 | 接口变化 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 校准层接入 `Router` | 已满足，`FitCalibration` 已实现 | 新增 `WithCalibration(map[modelID]Calibration)` Option；`quality` 阶段在预测器输出后、评分前对每个候选应用 `Calibration.Apply`；无校准参数的模型原样透传 | 在 `eval` 包导出 `BrierScore`，报告增加校准前后的 Brier 列；RouterBench train split 拟合、test split 评测，校准后的 Brier 低于未校准；预测器错误仍走 `fallback` | 新增一个 `Option`，`Trace.Predictor` 追加校准版本标记 |
+| 2 | 带 embedding 的 RouterBench 评测 | 已满足，pkl 含 `prompt` 字段 | 用一次 embedding 模型为 36,497 条题目生成向量，存为 `routerbench_0shot_emb.json`（不入库，提供下载脚本）；`NewEloStrategy` 配置 `Embedder` 从文件读取向量 | `elo` 与 `static` 在同一张表上有可解释的差异；若 `balanced` 准确率提升 ≥ 2 个百分点则继续投资预测器，否则记录到 14 章并换方向 | 无 |
+| 3 | 持久化 `Recorder` | 已满足 | 新增 `postgres` 子包实现 `Recorder`，表结构对应 `Record`；`Request` 字段按 `PrivacyLevel` 决定是否落库；提供 `LoadRecords` 供 `BattlesFromRecords` 使用 | 单元测试覆盖写入、读取和隐私过滤；不引入 ORM，用 `database/sql` | 新增子包，核心包不变 |
+| 4 | Pareto 曲线图 | 已满足 | 把 7.5 节的表画成准确率-成本散点图，放进 README | 图中每个策略一个点，Oracle 和最强单模型作为参考线 | 无 |
 
-### 13.2 中期：让预测器随数据成长（v0.3）
+四项互不依赖，但 2 的结论决定是否继续做 13.2 节的预测器，所以 2 应尽早做。
 
-目标：缩小 `balanced` 与 Oracle 之间的差距。当前差距 22.7 个百分点，全部来自质量预测的精度。
+### 13.2 中期：让预测器随数据成长（v0.4）
+
+目标：缩小 `balanced` 与 Oracle 之间的差距。当前差距 22.7 个百分点，全部来自质量预测的精度。进入本阶段的前置条件：13.1 节第 2 项证明请求级相似度确实能提升预测，或第 3 项的持久化 Recorder 已积累上千条真实记录。
 
 | 任务 | 触发条件 | 做法 | 接口变化 |
 | --- | --- | --- | --- |
-| Elo 预测器 | ✅ 已实现 | 用相似度作样本权重做 Bradley-Terry 拟合，以能力表为锚，见 5.2 节 | `EloPredictor`，实现 `QualityPredictor`；无 embedding 时等于静态表 |
-| 双塔预测器 | 有上千条记录 | Python 训练脚本导出 JSON 权重，Go 侧推理，见 5.3 节 | 新增 `DualTowerPredictor`，实现 `QualityPredictor` |
+| 双塔预测器 | 有上千条带 embedding 的记录 | Python 训练脚本导出 JSON 权重，Go 侧推理，见 5.3 节 | 新增 `DualTowerPredictor`，实现 `QualityPredictor` |
 | 预测器集成 | 两个以上预测器可用 | 按各自在验证集上的准确率加权 | 新增 `EnsemblePredictor`，实现 `QualityPredictor` |
-| 在 RouterBench 上对比三个预测器 | 部分完成 | static 与 elo 已在同一张表；RouterBench 无 embedding，elo 与 static 持平。需要在带 embedding 的数据上重新对比 | 无 |
+| 三个预测器在同一数据上对比 | 三个预测器都有实现 | 同一张表加行，数据必须是带 embedding 的 | 无 |
 
 三个预测器共用 `QualityPredictor` 接口，外层评分公式不变。用户换预测器只改一个 Option。
 
-### 13.3 远期：按需扩展（v0.4+）
+### 13.3 远期：按需扩展（v0.5+）
 
 三个方向互不依赖，哪个需求先来先做哪个。
 
@@ -876,3 +904,35 @@ vLLM `multi_factor` 也是这样处理的：它的配置里有 `KVPressure`、`H
 | 权重自适应 | 用户要根据反馈自动调权重 | 用 `Recorder` 数据驱动 bandit 策略，定期更新 `Weights` | 无，权重本来就是输入 |
 
 设计原则：Siftline 只回答“给定请求和候选集，哪个更好”，其他职责（是否上云、是否级联、是否验证）由独立的算法承担，通过接口组合。
+
+## 14. 决策记录
+
+记录改变方向或确定优先级的判断。只追加，不删除；被推翻的决策保留并标注"已被决策 N 推翻"。
+
+### 决策 1（2026-12-29）：成本归一化使用带指数的比值
+
+- **背景**：RouterBench 上模型价格相差 60 倍，线性比值 `(min/cost)` 把所有非最便宜模型的成本分压到 0.02 以下。
+- **决定**：改为 `(min/cost)^α`，α 默认 0.5。
+- **结果**：`balanced` 准确率 0.5323 → 0.5435，成本同时下降。
+- **状态**：有效。
+
+### 决策 2（2026-12-30）：Elo 预测器以能力表为锚，不再单独输出 σ(R)
+
+- **背景**：Bradley-Terry 的 rating 是相对量，只有差值有意义。最初按设计文档写成 `σ(R/400)`，在 10:0 的胜负下两个模型的 quality 只差 0.003，评分公式无法区分。
+- **决定**：`q̂ = Anchor[m][task] + Gain · (R_local − R_global)`，Anchor 与能力表同构，缺口回退顺序与 `StaticPredictor` 一致。
+- **理由**：保证无 embedding 时 Elo 逐样本等于静态表，不会比阶段一差；有 embedding 时按 rating 偏移修正。
+- **状态**：有效。
+
+### 决策 3（2026-12-30）：在补上带 embedding 的评测之前，暂停投入新的预测器算法
+
+- **背景**：Elo 在 RouterBench 上与静态表完全一致（0.6403 / 0.5435），原因是数据集没有题目 embedding，同一任务内所有历史胜负权重相同。双塔预测器依赖同样的输入，在这个数据上也会持平。
+- **决定**：先做 13.1 节的四项基础设施，其中第 2 项（带 embedding 的评测）的结果决定是否进入 13.2 节。
+- **判断标准**：带 embedding 后 `balanced` 准确率提升 ≥ 2 个百分点，继续做预测器；否则记录到本章，转向其他方向（例如按题目难度而非相似度路由）。
+- **状态**：有效。
+
+### 决策 4（2026-12-30）：`Decision` 不携带原始请求
+
+- **背景**：`BattlesFromRecords` 需要请求的文本和任务类型。最初把 `*Request` 挂在 `Trace` 上，评审指出这会让请求全文随 `Decision` 进入 `Recorder`，绕过 `PrivacyLevel` 的保护。
+- **决定**：`Trace` 不持有请求；`MemoryRecorder.RecordWith` 由调用方显式传入请求并深拷贝保存，`Record` 不保留请求。
+- **理由**：隐私保护必须是默认行为，记录请求需要显式选择。
+- **状态**：有效。

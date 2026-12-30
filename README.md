@@ -306,7 +306,7 @@ eval/            RouterBench harness: dataset loader, baselines, report
 eval/cmd/eval    go run ./eval/cmd/eval to reproduce the numbers below
 eval/data/       converted dataset (5 MB JSON) and the conversion script
 examples/        runnable examples
-docs/design.md   full design document
+docs/design.md   the complete design document, kept in sync with code
 ```
 
 ## Status
@@ -357,16 +357,28 @@ rating collapses to the global one. Elo's gain comes from
 request-level similarity and needs embedded history to show; see the
 design document for the anchoring argument.
 
-Not yet done: dual-tower predictor, wiring calibration into `Router`,
-Pareto chart image. See the roadmap in the design document.
+### What comes next
+
+1. Wire `Calibration` into `Router` so predictor outputs mean what
+   they say.
+2. Re-run the comparison with prompt embeddings so Elo's request-level
+   similarity can actually act; this decides whether more predictor
+   work pays off.
+3. A persistent `Recorder` so real deployments produce training data.
+4. A Pareto chart of the table above.
+
+The roadmap with acceptance criteria, and the decision log behind
+these priorities, live in the design document.
 
 ## Design document
 
-[`docs/design.md`](docs/design.md) covers goals and scope, the full
-interface, the three decision layers with every fallback, the scoring
-formulas with a worked example (reproduced exactly by the tests), the
-predictor roadmap, evaluation methodology and the factor design
-rationale.
+[`docs/design.md`](docs/design.md) is the single complete design: goals
+and scope, the full interface, the three decision layers with every
+fallback, the scoring formulas with a worked example (reproduced exactly
+by the tests), the predictor design, evaluation methodology, the factor
+rationale, the roadmap with acceptance criteria and a decision log. It
+is updated in the same commit as any change it describes; this README
+is only an introduction.
 
 ## Contributing
 
